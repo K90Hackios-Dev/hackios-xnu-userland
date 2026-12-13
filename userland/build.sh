@@ -92,6 +92,12 @@ if [ "${JOBS+x}" != x ]; then
 fi
 [ "${WIFID-1}" != 0 ] && IOS_JOBS="$IOS_JOBS com.apple.wifid"
 
+BB_LAND_MASK=${BB_LAND_MASK:-0}
+case "$BB_LAND_MASK" in
+0|1|2|3) ;;
+*) echo "build.sh: BB_LAND_MASK must be 0 (none), 1 (pkt only), 2 (PDP only) or 3 (both)" >&2; exit 1 ;;
+esac
+
 SILEO_BIN="chmod cp mkdir mv rm"
 INJECT=${INJECT-"/annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard MercuryPosterExtension WidgetRenderer_Default SharingUIService Preferences lsd wifid
 /annibale/lib/libannibale-vt.dylib videocodecd mediaserverd com.apple.WebKit.GPU video_decode_test video_player_test"}
@@ -99,6 +105,9 @@ INJECT=${INJECT-"/annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard Me
 [ -n "$STOREFRONT" ] && INJECT="$INJECT
 /annibale/lib/libannibale-store.dylib appstored AppStore
 /annibale/lib/libannibale-fairplay.dylib fairplayd.H2"
+
+INJECT="$INJECT
+/annibale/lib/libannibale-bb.dylib CommCenter"
 
 mkdir -p obj obj/.deps
 
@@ -158,6 +167,20 @@ if [ -d "$IOS/rootfs/usr/lib" ]; then
 else
 	python3 compile_targets.py --drv-dir "$DRV" --minimal
 fi
+
+# libannibale-bb.dylib: the CommCenter baseband hooks (src/inject/inject_bb.c, plus the x8-sret
+# CarrierBundleUtilities wrapper in inject_bb_cxx.cpp, compiled apart so no libc++ is linked).
+# The wrapper and shouldUseAPMediaStack symbols live in private dylibs with no SDK stubs, so the
+# link allows dynamic lookup; CommCenter loads both dylibs itself.
+# BB_NO_INTERPOSE=1 builds the isolation variant: hook bodies stay compiled but the __interpose
+# section is left empty (dyld-load crash bisection; scalar overrides and RTP guard unaffected).
+# BB_LAND_MASK (validated above) selects which scalar landings compile in: 0 none (default), 1 pkt only, 2 PDP only, 3 both.
+BB_NO_INTERPOSE_FLAGS=""
+[ "${BB_NO_INTERPOSE-0}" = 1 ] && BB_NO_INTERPOSE_FLAGS="-DANNIBALE_BB_NO_INTERPOSE"
+$DYN -c -fno-exceptions -fno-rtti -Wall -Wextra $BB_NO_INTERPOSE_FLAGS -DANNIBALE_BB_LAND_MASK=$BB_LAND_MASK -o obj/inject_bb_cxx.o src/inject/inject_bb_cxx.cpp || exit 1
+$DYN -dynamiclib -install_name /annibale/lib/libannibale-bb.dylib -Wall -Wextra $BB_NO_INTERPOSE_FLAGS -DANNIBALE_BB_LAND_MASK=$BB_LAND_MASK -framework CoreFoundation \
+	-undefined dynamic_lookup -o obj/libannibale-bb.dylib src/inject/inject_bb.c obj/inject_bb_cxx.o || exit 1
+sign_adhoc obj/libannibale-bb.dylib
 
 # --- the small image ------------------------------------------------------------------------------
 rm -rf root
@@ -275,7 +298,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	for l in libannibale.dylib libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
 		libannibale-media.dylib libannibale-vt.dylib libannibale-store.dylib \
 		libannibale-fairplay.dylib libannibale-app.dylib libannibale-tweaks.dylib \
-		libannibalemetal.dylib; do
+		libannibalemetal.dylib libannibale-bb.dylib; do
 		[ -f obj/$l ] && cp obj/$l root/lib/
 	done
 
