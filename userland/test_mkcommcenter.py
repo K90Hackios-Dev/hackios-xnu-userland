@@ -18,7 +18,6 @@ IOS = Path(os.environ["IOS"]) if os.environ.get("IOS") else Path(__file__).resol
 if not IOS.is_absolute():
     IOS = (Path(__file__).resolve().parent / IOS).resolve()
 COMM_CENTER = IOS / "rootfs/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter"
-SIGNER = Path("/usr/bin/codesign").is_file() if sys.platform == "darwin" else shutil.which(os.environ.get("LDID", "ldid")) is not None
 PATCH_OFFSETS = (0x8C444, 0x8F4D0)
 spec = importlib.util.spec_from_file_location("mkcommcenter", SCRIPT)
 mkcommcenter = importlib.util.module_from_spec(spec)
@@ -45,7 +44,6 @@ def body_diffs(source, dest):
 
 
 @unittest.skipUnless(COMM_CENTER.is_file(), "the 23G90 CommCenter is only in a local ios26 tree")
-@unittest.skipUnless(SIGNER, "no codesign or ldid on this host")
 class PatchedCopyTest(unittest.TestCase):
     def test_patches_two_guards_and_keeps_entitlements(self):
         source = COMM_CENTER.read_bytes()
@@ -64,6 +62,11 @@ class PatchedCopyTest(unittest.TestCase):
                 self.assertEqual(copy[offset - 0x30:offset - 0x28], mkcommcenter.TARGET_8B)
             expected = sorted({offset + i for offset in PATCH_OFFSETS for i in range(4)})
             self.assertEqual(body_diffs(source, copy), expected)
+            self.assertEqual(len(copy), len(source))
+            total_diffs = sum(a != b for a, b in zip(source, copy))
+            self.assertLessEqual(total_diffs, 8 + 2 * 32)
+            mem_copy, _ = mkcommcenter.patch_commcenter_bytes(source)
+            self.assertEqual(mem_copy, copy)
             source_sig, copy_sig = signature_of(source), signature_of(copy)
             self.assertEqual(copy_sig["entitlements_xml"], source_sig["entitlements_xml"])
             self.assertEqual(plistlib.loads(copy_sig["entitlements_xml"]),

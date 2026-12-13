@@ -28,12 +28,14 @@ Strict validation, all before anything is written: the 20-byte guard pattern mus
 patch-0x30 must be the expected 8 bytes; both sites must lie in __TEXT,__text; the input sha256, LC_UUID and
 CodeDirectory identifier must match the pinned 23G90 values below. Any mismatch exits without creating DEST.
 
-Entitlements: the XML in the embedded entitlements blob (CS slot 5) is extracted and handed to the signer unchanged;
-the codesign path also receives the original identifier and page size, and the signed copy's embedded entitlements XML
-is compared byte for byte with the input afterwards. Signing follows compile_targets.py: /usr/bin/codesign on Darwin, $LDID
-(default ldid) elsewhere. Entitlements survive in full here because the kernel hands a process the entitlements its
-signature lists (hackios-xnu-kernel/xnu/files/libkern/amfi/miniamfi_entitlements.cpp) and a program with no signature
-holds none, so a dropped entitlement removes the matching permission.
+Entitlements & signing: the stock 23G90 CommCenter already carries an ad-hoc CodeDirectory (flags 0x2, sha256,
+4096-byte pages) with seven special slots including embedded XML (slot 5) and DER (slot 7) entitlements. Because
+patching two instructions changes only two code pages and keeps the file size and layout unchanged, rehash_codesig()
+recomputes those two SHA-256 page hashes in place inside the CodeDirectory in pure Python. No external codesign or
+ldid binary is required, macOS and Linux produce byte-identical output, all seven special slots survive untouched,
+and macOS runs /usr/bin/codesign --verify --strict afterwards to confirm the signature. Entitlements survive in full
+because the kernel hands a process the entitlements its signature lists
+(hackios-xnu-kernel/xnu/files/libkern/amfi/miniamfi_entitlements.cpp) and a program with no signature holds none.
 
 TrustCache: no TrustCache is written by default. This kernel registers miniamfi in place of AMFI
 (hackios-xnu-kernel/xnu/files/libkern/amfi/miniamfi.c): "No trust cache contains anything, and there is no signature
@@ -202,29 +204,46 @@ def build_trustcache_v1(cdhash_hex):
     return header + struct.pack("<20sBB", entry, 2, 0)  # hash type 2 is sha256
 
 
-def sign_binary(path, ent_path, identifier, page_size):
-    if sys.platform == "darwin":
-        cmd = ["/usr/bin/codesign", "--force", "--sign", "-", "-i", identifier,
-               "--pagesize", str(page_size), "--entitlements", str(ent_path), str(path)]
-    else:
-        cmd = [os.environ.get("LDID", "ldid"), f"-S{ent_path}", str(path)]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise ValueError(f"signing {path} failed: {proc.stderr.strip() or proc.stdout.strip()}")
-    if sys.platform == "darwin":
-        proc = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(path)], capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise ValueError(f"signature verification failed for {path}: {proc.stderr.strip()}")
+def rehash_codesig(patched, layout, sites):
+    """Update affected CodeDirectory page hashes in place and ensure CS_ADHOC (0x2) is set."""
+    cs_off, cs_size = layout["code_sig"]
+    if cs_size < 12 or cs_off + cs_size > len(patched):
+        raise ValueError(f"LC_CODE_SIGNATURE out of bounds: offset {cs_off} size {cs_size}")
+    magic, length, count = struct.unpack_from(">3I", patched, cs_off)
+    if magic != CSMAGIC_EMBEDDED_SIGNATURE or length > cs_size or count < 1:
+        raise ValueError(f"invalid CS SuperBlob header: magic 0x{magic:08x} length {length} count {count}")
+    cd_rel = None
+    for index in range(count):
+        slot_type, slot_off = struct.unpack_from(">2I", patched, cs_off + 12 + index * 8)
+        if slot_type == 0:
+            cd_rel = slot_off
+            break
+    if cd_rel is None:
+        raise ValueError("CS SuperBlob has no CodeDirectory")
+    cd_off = cs_off + cd_rel
+    cd_magic, cd_len, _ver, flags, hash_off, _ident_off, _nspec, ncode, code_limit = struct.unpack_from(">9I", patched, cd_off)
+    hash_size, hash_type, _platform, page_shift = struct.unpack_from(">4B", patched, cd_off + 36)
+    if cd_magic != CSMAGIC_CODEDIRECTORY or cd_rel + cd_len > length or hash_type != 2 or hash_size != 32:
+        raise ValueError("CodeDirectory is not the expected sha256 layout")
+    if code_limit != cs_off:
+        raise ValueError(f"unexpected CodeDirectory codeLimit 0x{code_limit:x} (expected 0x{cs_off:x})")
+    page_size = 1 << page_shift
+    pages = sorted({(site["patch_offset"] + i) // page_size for site in sites for i in range(4)})
+    for page_idx in pages:
+        if page_idx >= ncode:
+            raise ValueError(f"patched page {page_idx} exceeds nCodeSlots {ncode}")
+        start = page_idx * page_size
+        end = min(start + page_size, code_limit)
+        digest = hashlib.sha256(patched[start:end]).digest()
+        hpos = cd_off + hash_off + page_idx * hash_size
+        if hpos + hash_size > cd_off + cd_len:
+            raise ValueError(f"CodeDirectory hash slot {page_idx} out of bounds")
+        patched[hpos:hpos + hash_size] = digest
+    struct.pack_into(">I", patched, cd_off + 12, flags | 0x2)
 
 
-def patch_commcenter(source, dest, trustcache=None):
-    """Write the patched, re-signed copy to dest and return a record of the input, output and both sites."""
-    source, dest = Path(source), Path(dest)
-    if not source.is_file():
-        raise FileNotFoundError(f"input not found: {source}")
-    if source.resolve() == dest.resolve():
-        raise ValueError("output path is the input path; the input is read-only")
-    data = source.read_bytes()
+def patch_commcenter_bytes(data):
+    """Patch 23G90 CommCenter bytes in memory and update its ad-hoc CodeDirectory in place."""
     layout = parse_macho(data)
     sites = find_sites(data, layout)
     code_sig = parse_code_signature(data, layout)
@@ -238,51 +257,65 @@ def patch_commcenter(source, dest, trustcache=None):
     patched = bytearray(data)
     for site in sites:
         patched[site["patch_offset"]:site["patch_offset"] + 4] = PATCH_INSN
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = ent_tmp = None
-    try:
-        fd, tmp_name = tempfile.mkstemp(prefix=".commcenter-", dir=dest.parent)
-        tmp = Path(tmp_name)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(patched)
-        os.chmod(tmp, 0o755)
-        fd, ent_name = tempfile.mkstemp(prefix=".commcenter-ent-", dir=dest.parent)
-        ent_tmp = Path(ent_name)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(code_sig["entitlements_xml"])
-        sign_binary(tmp, ent_tmp, code_sig["identifier"], code_sig["page_size"])
-        final = tmp.read_bytes()
-        final_layout = parse_macho(final)
-        final_sig = parse_code_signature(final, final_layout)
-        if final_layout["uuid"] != layout["uuid"]:
-            raise ValueError("signing changed LC_UUID")
-        if final_sig["entitlements_xml"] != code_sig["entitlements_xml"]:
-            raise ValueError("signing changed the embedded entitlements")
-        if sys.platform == "darwin" and final_sig["identifier"] != code_sig["identifier"]:
-            raise ValueError(f"signing changed the identifier to {final_sig['identifier']!r}")
-        for site in sites:
-            if final[site["patch_offset"]:site["patch_offset"] + 4] != PATCH_INSN:
-                raise ValueError(f"signed copy does not carry the patch at 0x{site['patch_offset']:x}")
-        if trustcache is not None:
-            trustcache = Path(trustcache)
-            trustcache.parent.mkdir(parents=True, exist_ok=True)
-            trustcache.write_bytes(build_trustcache_v1(final_sig["cdhash"]))
-        os.replace(tmp, dest)
-        tmp = None
-    finally:
-        for leftover in (tmp, ent_tmp):
-            if leftover is not None and leftover.exists():
-                leftover.unlink()
-    record = {"source": str(source), "source_sha256": source_sha256, "source_size": len(data),
+    rehash_codesig(patched, layout, sites)
+    final = bytes(patched)
+    final_layout = parse_macho(final)
+    final_sig = parse_code_signature(final, final_layout)
+    if final_layout["uuid"] != layout["uuid"]:
+        raise ValueError("rehashing changed LC_UUID")
+    if final_sig["entitlements_xml"] != code_sig["entitlements_xml"]:
+        raise ValueError("rehashing changed the embedded entitlements")
+    if final_sig["identifier"] != code_sig["identifier"]:
+        raise ValueError(f"rehashing changed the identifier to {final_sig['identifier']!r}")
+    for site in sites:
+        if final[site["patch_offset"]:site["patch_offset"] + 4] != PATCH_INSN:
+            raise ValueError(f"patched copy does not carry the patch at 0x{site['patch_offset']:x}")
+    record = {"source_sha256": source_sha256, "source_size": len(data),
               "uuid": layout["uuid"], "identifier": code_sig["identifier"],
-              "output": str(dest), "output_sha256": hashlib.sha256(dest.read_bytes()).hexdigest(),
-              "output_size": dest.stat().st_size, "cdhash": final_sig["cdhash"],
+              "output_sha256": hashlib.sha256(final).hexdigest(),
+              "output_size": len(final), "cdhash": final_sig["cdhash"],
               "page_size": final_sig["page_size"],
               "entitlements": {"bytes": len(code_sig["entitlements_xml"]),
                                "sha256": hashlib.sha256(code_sig["entitlements_xml"]).hexdigest(),
                                "keys": len(plistlib.loads(code_sig["entitlements_xml"])),
                                "byte_identical_after_signing": True},
-              "patches": sites, "trustcache": str(trustcache) if trustcache is not None else None}
+              "patches": sites}
+    return final, record
+
+
+def patch_commcenter(source, dest, trustcache=None):
+    """Write the patched, re-signed copy to dest and return a record of the input, output and both sites."""
+    source, dest = Path(source), Path(dest)
+    if not source.is_file():
+        raise FileNotFoundError(f"input not found: {source}")
+    if source.resolve() == dest.resolve():
+        raise ValueError("output path is the input path; the input is read-only")
+    final, record = patch_commcenter_bytes(source.read_bytes())
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".commcenter-", dir=dest.parent)
+        tmp = Path(tmp_name)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(final)
+        os.chmod(tmp, 0o755)
+        if sys.platform == "darwin" and Path("/usr/bin/codesign").is_file():
+            proc = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(tmp)],
+                                  capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise ValueError(f"signature verification failed for {tmp}: {proc.stderr.strip()}")
+        if trustcache is not None:
+            trustcache = Path(trustcache)
+            trustcache.parent.mkdir(parents=True, exist_ok=True)
+            trustcache.write_bytes(build_trustcache_v1(record["cdhash"]))
+        os.replace(tmp, dest)
+        tmp = None
+    finally:
+        if tmp is not None and tmp.exists():
+            tmp.unlink()
+    record["source"] = str(source)
+    record["output"] = str(dest)
+    record["trustcache"] = str(trustcache) if trustcache is not None else None
     return record
 
 

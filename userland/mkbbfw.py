@@ -9,12 +9,12 @@ BOOT_TREE is the root of the boot volume that init moves to /private/preboot whe
 
   BOOT_TREE/<boot-manifest-hash>/usr/local/standalone/firmware/Baseband/Mav25
 
-with Info.plist and Options.plist of the system volume's /usr/standalone/update/Mav25.Release.bbfw (a zip) as files, and
-one symbolic link per image to TARGET/<image> (default /private/var/annibale/baseband/Mav25): the images are about 204 MB
-and the boot volume, which stays in memory, has a few MiB. init puts the images into TARGET at boot, out of the same zip
-on the system volume, before launchd starts CommCenter (src/boot/bbfw_extract.c, run by baseband_images in
-src/boot/init_mount.inc); --copy puts the images themselves into the folder instead of links. Every file of the zip
-other than the two plists is an image here, the way the restore saves them; IMAGES are the ones BBUpdater checks.
+with one symbolic link per file of the system volume's /usr/standalone/update/Mav25.Release.bbfw (a zip)
+to TARGET/<name> (default /private/var/annibale/baseband/Mav25): the images are about 204 MB and the boot
+volume stays in memory with zero Apple files copied into it. init puts every entry (including Info.plist and
+Options.plist) into TARGET at boot, out of the same zip on the system volume, before launchd starts CommCenter
+(src/boot/bbfw_extract.c, run by baseband_images in src/boot/init_mount.inc); --copy puts the files themselves
+into the folder instead of links. IMAGES are the firmware binaries BBUpdater checks.
 
 --prefs DIR writes DIR/com.apple.AppleBasebandManager.plist (build.sh: root/etc). A line of var.skel.extra copies it to
 PREFS_TARGET on the data volume, owned by _wireless (25), the user CommCenter runs as. BootControllerLegacy::bootModem
@@ -157,7 +157,7 @@ def main(argv):
             entry = dest / name
             if entry.is_symlink() or entry.exists():
                 entry.unlink()
-            if copy or name in PLISTS:
+            if copy:
                 entry.write_bytes(bbfw.read(name))
             else:
                 os.symlink(f"{options.get('--link', TARGET)}/{name}", entry)

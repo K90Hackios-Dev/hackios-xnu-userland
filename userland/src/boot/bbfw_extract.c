@@ -3,10 +3,10 @@
  *
  * init runs it before launchd (src/boot/init_mount.inc, baseband_images) with the system volume's
  * /usr/standalone/update/Mav25.Release.bbfw and /private/var/annibale/baseband/Mav25, where the
- * links of the boot volume's firmware folder lead (userland/mkbbfw.py). Every file of the zip but
- * Info.plist and Options.plist is an image; the boot volume has those two as files. BBUpdater opens
- * every image before it boots the modem, and one missing image ends the boot with "Miss images for
- * bootupInternal".
+ * links of the boot volume's firmware folder lead (userland/mkbbfw.py). Every flat file of the zip
+ * (including Info.plist and Options.plist) is extracted so the boot volume carries no IPSW files.
+ * BBUpdater opens every image before it boots the modem, and one missing image ends the boot with
+ * "Miss images for bootupInternal".
  *
  * An image is in place when DIR has a regular file of its name with the size the zip's central
  * directory gives: one lstat per image at every boot. The others are inflated into DIR/.NAME.partial,
@@ -142,7 +142,9 @@ inflate_image(int zip, const struct image *image, int out)
 		}
 		if (image->method == 0) {
 			produced = z.avail_in;
-			memcpy(out_buf, z.next_in, produced);
+			if (produced > 0) {
+				memcpy(out_buf, z.next_in, produced);
+			}
 			z.avail_in = 0;
 			ret = left == 0 ? Z_STREAM_END : Z_OK;
 		} else {
@@ -276,10 +278,8 @@ main(int argc, char **argv)
 		char path[1024];
 
 		at += 46 + e.name_len + le16(cd + at + 30) + le16(cd + at + 32);
-		if (at > cd_size || e.name_len == 0 || e.name[0] == '.' || memchr(e.name, '/', e.name_len) != NULL ||
-		    (e.name_len == 10 && memcmp(e.name, "Info.plist", 10) == 0) ||
-		    (e.name_len == 13 && memcmp(e.name, "Options.plist", 13) == 0)) {
-			continue;       /* the plists, a directory, or a name that is not one of a flat folder */
+		if (at > cd_size || e.name_len == 0 || e.name[0] == '.' || memchr(e.name, '/', e.name_len) != NULL) {
+			continue;       /* a directory, or a name that is not one of a flat folder */
 		}
 		if (total == sizeof(images) / sizeof(images[0]) || (e.method != 0 && e.method != 8) || (e.flags & 1) ||
 		    e.size == 0xffffffff || e.packed == 0xffffffff) {

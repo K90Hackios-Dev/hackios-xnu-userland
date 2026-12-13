@@ -17,17 +17,23 @@ spec = importlib.util.spec_from_file_location("mkbbfw", HERE / "mkbbfw.py")
 mkbbfw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mkbbfw)
 
-IMAGES = {name: (name.encode() * 4000)[:5000 + 37 * i] for i, name in enumerate(mkbbfw.IMAGES + ("pt.mbn",))}
+INFO_PLIST = plistlib.dumps({"com.apple.EmbeddedSoftwareRestore.Baseband.ChipId": "0x001F30E1"})
+IMAGES = {
+    "Info.plist": INFO_PLIST,
+    "Options.plist": b"",
+    **{name: (name.encode() * 4000)[:5000 + 37 * i] for i, name in enumerate(mkbbfw.IMAGES + ("pt.mbn",))},
+}
 STORED = "sec.elf"      # kept uncompressed in the test zip, as Options.plist is in Apple's
 
 
 def make_zip(path):
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("Info.plist", plistlib.dumps({"com.apple.EmbeddedSoftwareRestore.Baseband.ChipId": "0x001F30E1"}))
-        z.writestr(zipfile.ZipInfo("Options.plist"), b"")
         z.writestr("ignored/", b"")
         for name, data in IMAGES.items():
-            z.writestr(name, data, zipfile.ZIP_STORED if name == STORED else zipfile.ZIP_DEFLATED)
+            if name == "Options.plist":
+                z.writestr(zipfile.ZipInfo("Options.plist"), b"")
+            else:
+                z.writestr(name, data, zipfile.ZIP_STORED if name == STORED else zipfile.ZIP_DEFLATED)
 
 
 class ExtractTest(unittest.TestCase):
@@ -65,7 +71,7 @@ class ExtractTest(unittest.TestCase):
             self.assertEqual((self.dir / name).read_bytes(), data, name)
             self.assertEqual((self.dir / name).stat().st_mode & 0o7777, 0o644, name)
 
-    def test_every_image_but_the_plists_once(self):
+    def test_every_entry_once(self):
         first = self.run_it()
         self.assertEqual(first.returncode, 0, first.stdout)
         self.assertIn(f"{len(IMAGES)} images in {self.dir}, 0 already in place, {len(IMAGES)} written", first.stdout)

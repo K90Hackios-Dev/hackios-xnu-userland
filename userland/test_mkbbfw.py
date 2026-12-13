@@ -42,14 +42,15 @@ def run(*args):
 
 
 class FirmwareFolderTest(unittest.TestCase):
-    def test_plists_as_files_and_images_as_links_into_the_data_volume(self):
+    def test_all_entries_as_links_into_the_data_volume(self):
         with tempfile.TemporaryDirectory() as directory:
             boot = Path(directory) / "boot"
             self.assertEqual(run(make_rootfs(directory), boot).returncode, 0)
             dest = boot / FOLDER
             self.assertEqual({p.name for p in dest.iterdir()},
                              set(mkbbfw.PLISTS + mkbbfw.IMAGES) | {"restorexbl_sc.elf", "pt.mbn"})
-            self.assertFalse((dest / "Info.plist").is_symlink())
+            self.assertEqual(os.readlink(dest / "Info.plist"), "/private/var/annibale/baseband/Mav25/Info.plist")
+            self.assertEqual(os.readlink(dest / "Options.plist"), "/private/var/annibale/baseband/Mav25/Options.plist")
             self.assertEqual(os.readlink(dest / "qdsp6sw.mbn"), "/private/var/annibale/baseband/Mav25/qdsp6sw.mbn")
 
     def test_link_names_another_target_and_copy_puts_the_images_in_place(self):
