@@ -164,7 +164,7 @@ DENY = ('watchdog', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'softwareupdate',
         # these start, crash and are asked for again, over and over. (aggregated, which was among them, is where
         # iOS 16 keeps its power log -- com.apple.powerlog.plxpclogger.xpc and the rest -- that Settings > Battery
         # waits for; it now runs through a session.)
-        'homed', 'routined', 'duetexpertd', 'com.apple.dmd', 'syncdefaultsd', 'photoanalysisd', 'avconferenced',
+        'homed', 'routined', 'duetexpertd', 'com.apple.dmd', 'syncdefaultsd', 'photoanalysisd',
         'nearbyd',
         # fairplayd.H2 requires FairPlayIOKit (absent here) and exits(0) immediately while launchd keeps
         # com.apple.fairplayd.versioned / HostSpecialPort 17 receive rights alive, hanging locationd SAPInit
@@ -184,6 +184,7 @@ assert not any(word in 'com.apple.geod' for word in DENY), "geod must not be in 
 assert not any(word in 'com.apple.fairplaydeviceidentityd' for word in DENY), "fairplaydeviceidentityd must not be in DENY"
 assert not any(word in 'com.apple.nsurlsessiond' for word in DENY), "nsurlsessiond must not be in DENY"
 assert not any(word in 'com.apple.akd' for word in DENY), "akd must not be in DENY"
+assert not any(word in 'com.apple.avconferenced' for word in DENY), "avconferenced must not be in DENY"
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
