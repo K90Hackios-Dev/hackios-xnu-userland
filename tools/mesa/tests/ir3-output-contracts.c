@@ -96,6 +96,68 @@ test_alias(struct ir3_compiler *compiler, bool relative, bool immediate)
    ralloc_free(v);
 }
 
+static struct ir3_shader_variant *
+compile_outputs(struct ir3_compiler *compiler, nir_shader *nir)
+{
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   nir_validate_shader(nir, "output lookup input");
+   struct ir3_shader_options options = {0};
+   ir3_finalize_nir(compiler, &options.nir_options, nir);
+   struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &options);
+   ir3_nir_post_finalize(shader);
+   struct ir3_shader_variant *v = ir3_shader_get_variant(
+      shader, &(struct ir3_shader_key){0}, false, false, NULL, NULL);
+   if (!v)
+      ir3_shader_destroy(shader);
+   return v;
+}
+
+static void
+test_binning_position(struct ir3_compiler *compiler, unsigned pos)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, ir3_get_compiler_options(compiler), "position_%u", pos);
+   nir_def *input = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+      .base = 0, .dest_type = nir_type_float32,
+      .io_semantics = {.location = VERT_ATTRIB_GENERIC0, .num_slots = 1});
+   nir_store_output(&b, nir_trim_vector(&b, input, 2), nir_imm_int(&b, 0),
+      .base = 1 - pos, .write_mask = 3, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+   nir_store_output(&b, input, nir_imm_int(&b, 0),
+      .base = pos, .write_mask = 15, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+   b.shader->num_inputs = 1;
+   b.shader->num_outputs = 2;
+   struct ir3_shader_variant *vs = compile_outputs(compiler, b.shader);
+   struct ir3_shader_variant *bs = vs ? vs->binning : NULL;
+   check("draw exports position and varying", vs &&
+         ir3_find_output_regid(vs, VARYING_SLOT_POS) != INVALID_REG &&
+         ir3_find_output_regid(vs, VARYING_SLOT_VAR0) != INVALID_REG);
+   check(pos ? "binning position after varying" : "binning position first",
+         bs && ir3_find_output_regid(bs, VARYING_SLOT_POS) != INVALID_REG &&
+         ir3_find_output_regid(bs, VARYING_SLOT_VAR0) == INVALID_REG);
+   if (vs)
+      ir3_shader_destroy(vs->shader);
+}
+
+static void
+test_constant_color(struct ir3_compiler *compiler)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, ir3_get_compiler_options(compiler), "constant_color");
+   nir_store_output(&b, nir_imm_vec4(&b, 0, 1, 0, 1), nir_imm_int(&b, 0),
+      .base = 0, .write_mask = 15, .src_type = nir_type_float32,
+      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+   b.shader->num_outputs = 1;
+   struct ir3_shader_variant *fs = compile_outputs(compiler, b.shader);
+   int idx = fs ? ir3_find_output(fs, (gl_varying_slot)FRAG_RESULT_DATA0) : -1;
+   check("fully aliased color remains visible without a register",
+         idx >= 0 && fs->outputs[idx].aliased_components == 0xf &&
+         fs->outputs[idx].regid == INVALID_REG);
+   if (fs)
+      ir3_shader_destroy(fs->shader);
+}
+
 static void
 test_fsat(struct ir3_compiler *compiler, nir_op op, bool second_use)
 {
@@ -177,6 +239,9 @@ main(void)
       NULL, &id, fd_dev_info_raw(&id),
       &(struct ir3_compiler_options){.disable_cache = true});
    check("A830 supports alias.rt", compiler->info->props.has_alias_rt);
+   test_binning_position(compiler, 0);
+   test_binning_position(compiler, 1);
+   test_constant_color(compiler);
    test_alias(compiler, true, false);
    test_alias(compiler, false, false);
    test_alias(compiler, false, true);

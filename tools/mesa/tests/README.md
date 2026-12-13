@@ -2,7 +2,7 @@
 
 ## 1. 运行
 
-`test-ir3-output-contracts.py` 从固定 SHA-256 的 Mesa 26.2.5 发布包解压源码，在新目录构建原生 `libfreedreno_ir3`、NIR 与测试程序。它先运行旧版，再应用 `0018-ir3-alias-relative-and-fsat.patch` 并重新编译同一测试。测试不访问 GPU。
+`test-ir3-output-contracts.py` 从固定 SHA-256 的 Mesa 26.2.5 发布包解压源码，在新目录构建原生 `libfreedreno_ir3`、NIR 与测试程序。它先运行旧版，再应用 `0018-ir3-alias-relative-and-fsat.patch` 和 `0035-ir3-skip-unassigned-outputs.patch`，重新编译同一测试。测试不访问 GPU。
 
 依赖为 Python 3.12 或更新版本、Mako、PyYAML、packaging、Meson 1.12.1、C/C++ 编译器、Ninja、Bison 3.8、Flex、pkg-config 与 patch。macOS 自带的 Bison 版本过旧；使用 Homebrew Bison，并将其目录放在 `PATH` 前面。构建使用 `--wrap-mode=nofallback`，缺少依赖会直接报告，不下载 Meson 子项目。
 
@@ -17,14 +17,17 @@ PATH="$(brew --prefix bison)/bin:$PATH" CC=clang CXX=clang++ \
   --work-dir out/ir3-output-contracts --jobs 4
 ```
 
-脚本仅在新目录中追加测试目标，不修改 `mk-mesa.sh` 使用的源码或构建目录。`baseline.log` 和 `fixed.log` 包含每项检查及生成的 A830 指令；`setup.log`、`baseline-build.log`、`fixed-build.log` 和 `patch.log` 保存构建输出。正常结束要求旧版测试返回失败，修复版返回成功。
+脚本仅在新目录中追加测试目标，不修改 `mk-mesa.sh` 使用的源码或构建目录。`baseline.log` 和 `fixed.log` 包含每项检查及生成的 A830 指令。构建输出保存在 `setup.log`、`baseline-build.log`、`fixed-build.log` 和各补丁的 `*.patch.log`。旧版必须复现位置输出丢失，修复版必须通过全部检查。
 
 ## 2. 样本与检查
 
-`ir3-output-contracts.c` 直接调用 `ir3_create_alias_rt()`，并通过 NIR finalize、`ir3_compile_shader_nir()` 与 ISA assembler 编译四个片元着色器。检查读取 IR 对象中的输出掩码、SSA 引用、寄存器、指令类型和饱和标记，反汇编文本仅供检查。
+`ir3-output-contracts.c` 通过 `ir3_shader_get_variant()` 编译同一顶点着色器的绘制和分箱版本，检查各自的位置寄存器及插值输出。片元测试检查纯色输出查找，另直接调用 `ir3_create_alias_rt()`，并通过 NIR finalize、`ir3_compile_shader_nir()` 与 ISA assembler 检查输出掩码、SSA 引用、寄存器、指令类型和饱和标记。
 
 | 样本 | 旧版 26.2.5 | 应用补丁后 |
 | --- | --- | --- |
+| 纹理坐标在位置之前 | 绘制版本正常，分箱查到 `INVALID_REG` | 分箱读到有效位置寄存器，纹理坐标已移除 |
+| 位置在纹理坐标之前 | 两个版本都读到有效位置寄存器 | 相同行为 |
+| 纯色片元输出 | 四个分量均由 `alias.rt` 写入，无通用寄存器，仍可查到输出 | 相同行为 |
 | 相对常量 MOV 输出，偏移 12、地址值 4 | 生成 alias.rt，移除原输出，检查失败 | 无 alias.rt，原 SSA 输出、偏移和地址保留 |
 | 绝对常量 c3.x 输出 | 生成 alias.rt，源寄存器保留 | 相同行为 |
 | 立即数 0.5 输出 | 生成 alias.rt，值保留 | 相同行为 |

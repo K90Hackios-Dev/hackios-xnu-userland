@@ -60,6 +60,7 @@
     - `bo_new()` 在内核拒绝新建 BO 后，把 `bo_cache` 与 `ring_cache` 里的 BO 全部还给内核，有归还时再请求一次；做法与上游 amdgpu winsys 在 `amdgpu_bo_create` 失败后 `amdgpu_clean_up_buffer_managers` 再重试一致。内核侧 `AnnibaleGPUMemory.inc` 的 `reclaimSpace()` 同时回收各客户端的保留池。
     - `fd_bo_from_dmabuf_drm()` 导入 IOSurface 时，内核以 `ENOSPC`、`EMFILE` 或 `ENOMEM` 拒绝，同样归还一次后重试，其他错误照旧返回。
     - `fd_bo_cache_cleanup()` 改为返回放掉的 BO 数。每次归还打印一行 `fd bo purge: …`。宿主测试 `test-fd-bo-cache-reuse.py --mutations` 覆盖 0034 的归还、重试与导入分支。
+35. `0035-ir3-skip-unassigned-outputs.patch`：分箱着色器移除普通插值输出后，空槽的 `slot` 与 `VARYING_SLOT_POS` 同为 0。`ir3_find_output()` 跳过既无寄存器又无 `alias.rt` 分量的空槽。宿主测试覆盖位置排在纹理坐标之前和之后的两种布局，以及四个颜色分量都通过 `alias.rt` 输出的片元着色器。
 
 `rebase-26/` 下的补丁按文件名顺序应用。两个 `0004` 开头的补丁分别来自 Turnip 与 A830 两条工作，修改的文件互不重叠。应用这一层补丁后的源码树，加上 `tools/mesa/annibale-drm` 与 `tools/mesa/air`，就是真机 AIR 库的构建源；`PREPARE=1 VERSION=26.2.5 SHA256=… REBASE=26 tools/mk-mesa.sh` 只执行到这一步，arm64e 构建见顶层 `tools/k90auto/setup-mesa-arm64e.py`。
 

@@ -86,10 +86,12 @@ def main():
     executable = str(work / "build" / TARGET)
     run([executable], work, env, "baseline.log", expected=1)
 
-    patch = tests.parent / "rebase-26/0018-ir3-alias-relative-and-fsat.patch"
-    with patch.open() as source:
-        run(["patch", "--batch", "--forward", "-p1", "-d", str(mesa)],
-            work, env, "patch.log", stdin=source)
+    if "FAIL: binning position after varying" not in (work / "baseline.log").read_text():
+        raise RuntimeError("baseline did not reproduce the missing binning position")
+    for name in ("0018-ir3-alias-relative-and-fsat.patch", "0035-ir3-skip-unassigned-outputs.patch"):
+        with (tests.parent / "rebase-26" / name).open() as source:
+            run(["patch", "-t", "-N", "-F", "0", "-p1", "-d", str(mesa)],
+                work, env, f"{name}.log", stdin=source)
     run(build, work, env, "fixed-build.log")
     run([executable], work, env, "fixed.log")
     print(f"PASS: baseline tests fail and patched tests pass. Logs: {work}")
