@@ -10,7 +10,7 @@
 #                                   after init's checks; rc.ios runs a few iOS programs and halts
 #                      JOBS="..."   labels of the stock iOS launchd jobs to load (default: IOS_JOBS)
 #                      REST=1       ... and the rest of them, started only when asked for (see mkjobs.py)
-#                      WIFID=0      without wifid, iOS's Wi-Fi daemon, which is in by default (see below)
+#                      WIFID=0      omit wifid and its on-demand peer service wifip2pd
 #                      OSLOG="..."  labels of the jobs whose os_log output goes to the console
 #                      INJECT="..." the programs started with a library of ours, "LIBRARY NAME..." per line
 #                      STOREFRONT=1 ... and src/inject_store.c inside appstored
@@ -88,9 +88,9 @@ IOS_JOBS=${JOBS-"
 	com.apple.SpringBoard
 "}
 if [ "${JOBS+x}" != x ]; then
-	IOS_JOBS="$IOS_JOBS com.apple.systemstatusd com.apple.fontservicesd"
+	IOS_JOBS="$IOS_JOBS com.apple.systemstatusd com.apple.fontservicesd com.apple.mobile.lockdown"
 fi
-[ "${WIFID-1}" != 0 ] && IOS_JOBS="$IOS_JOBS com.apple.wifid"
+[ "${WIFID-1}" != 0 ] && IOS_JOBS="$IOS_JOBS com.apple.wifid com.apple.wifip2pd"
 
 BB_LAND_MASK=${BB_LAND_MASK:-0}
 case "$BB_LAND_MASK" in

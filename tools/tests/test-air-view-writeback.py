@@ -80,6 +80,10 @@ static const char *pixel_format_refusal(unsigned f) { (void)f;return "unsupporte
 static unsigned util_format_get_blocksize(enum pipe_format f) { (void)f;return 4; }
 static unsigned util_format_get_blockwidth(enum pipe_format f) { (void)f;return 1; }
 static unsigned util_format_get_blockheight(enum pipe_format f) { (void)f;return 1; }
+static unsigned util_format_get_nblocksy(enum pipe_format f, unsigned height) {
+    unsigned block = util_format_get_blockheight(f);
+    return (height + block - 1) / block;
+}
 static bool format_is_depth_stencil(enum pipe_format f) { (void)f;return false; }
 static const char *rwa_device_name(struct rwa_device *d) { (void)d;return "host-memory"; }
 static void pipe_resource_reference(struct pipe_resource **p,struct pipe_resource *q) { if(q)q->refs++;if(*p && !--(*p)->refs){free(*p);releases++;}*p=q; }
@@ -167,7 +171,7 @@ int main(int argc,char **argv) {
 def build(label, texts):
     alltext='\n'.join(texts)
     structs=structure(alltext,'rwa_texture')+structure(alltext,'rwa_buffer_texture')+structure(alltext,'rwa_btex_pin')
-    body='\n'.join(function(alltext,n) for n in ['buffer_texture_clear_written_locked','buffer_texture_clear_written','rgb2p_format','texture_format','texture_levels','texture_written'])
+    body='\n'.join(function(alltext,n) for n in ['buffer_texture_clear_written_locked','buffer_texture_clear_written','rgb2p_format','pvrtc_format','texture_format','texture_levels','texture_written','buffer_texture_span'])
     later='\n'.join(function(alltext,n) for n in ['buffer_texture_bytes','rows_hash','buffer_texture_download','pipe_target_from_rwa_type','rwa_texture_view','rwa_texture_set_swizzle','rwa_try_retain_u','buffer_textures_collect','buffer_textures_release','buffer_textures_forget','rwa_buffer_textures_writeback','texture_ensure_sampler_view','rwa_texture_destroy'])
     init='t->references = 1;' if 'unsigned references;' in structs else ''
     lock_start = alltext.index('static pthread_mutex_t rwa_lock =')
@@ -183,7 +187,7 @@ def build(label, texts):
         (OUT/(label+'-'+case+'.log')).write_text(r.stdout+r.stderr)
     return results
 
-names=['air_metal.c','air_metal_allocation.inc','air_metal_texture.inc','air_metal_resource_private.h','air_metal_rgb2p_private.h']
+names=['air_metal.c','air_metal_allocation.inc','air_metal_texture.inc','air_metal_resource_private.h','air_metal_rgb2p_private.h','air_metal_pvrtc.inc']
 texts=[(SRC/n).read_text() for n in names]
 results = build('production', texts)
 assert all(x == 0 for x in results)

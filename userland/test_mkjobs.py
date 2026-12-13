@@ -10,6 +10,41 @@ import unittest
 
 
 class JobGenerationTest(unittest.TestCase):
+    def test_local_device_name_and_wifi_jobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            daemons = root / 'System/Library/LaunchDaemons'
+            daemons.mkdir(parents=True)
+            out = root / 'jobs'
+            lockdown = 'com.apple.mobile.lockdown'
+            wifi = 'com.apple.wifip2pd'
+            unix = dict(SockFamily='Unix', SockPathName='/var/run/lockdown.sock')
+            sockets = dict(MyUnixSocket=unix, MyIPv4Socket=dict(SockFamily='IPv4', SockServiceName='62078'),
+                           MyIPv6Socket=dict(SockFamily='IPv6', SockServiceName='62078'))
+            jobs = {
+                lockdown: dict(ProgramArguments=['/usr/libexec/lockdownd'], Sockets=sockets, RunAtLoad=True,
+                               LaunchEvents={'com.apple.iokit.matching': {}}, RemoteServices={'remote': {}}),
+                wifi: dict(Program='/usr/libexec/wifip2pd', MachServices={wifi: True}),
+            }
+            for label, job in jobs.items():
+                (daemons / (label + '.plist')).write_bytes(plistlib.dumps(dict(job, Label=label)))
+            command = [sys.executable, str(Path(__file__).with_name('mkjobs.py')), str(root), str(out), *jobs]
+            subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+            local = plistlib.loads((out / (lockdown + '.plist')).read_bytes())
+            self.assertFalse({'LaunchEvents', 'RemoteServices', 'RunAtLoad'} & local.keys())
+            self.assertEqual(local['Sockets']['MyUnixSocket'], unix)
+            for family, address in [('IPv4', '127.0.0.1'), ('IPv6', '::1')]:
+                self.assertEqual(local['Sockets']['My' + family + 'Socket'],
+                                 dict(SockFamily=family, SockServiceName='62078', SockNodeName=address))
+            peer = plistlib.loads((out / (wifi + '.plist')).read_bytes())
+            self.assertEqual(peer['MachServices'], {wifi: True})
+            self.assertNotIn('RunAtLoad', peer)
+            del sockets['MyIPv6Socket']
+            (daemons / (lockdown + '.plist')).write_bytes(plistlib.dumps(dict(jobs[lockdown], Label=lockdown)))
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('unexpected lockdownd socket layout', result.stderr)
+
     def test_on_demand_jobs_with_environment_setting(self):
         script = Path(__file__).with_name('mkjobs.py')
         for packed in (None, '1'):

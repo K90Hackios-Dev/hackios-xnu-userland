@@ -25,7 +25,7 @@ PRELUDE = r'''
 #define RB_HALT 8
 #define reboot fake_reboot
 static int mount_error, checks, failures, skeleton_reads, restores, processes, rc_runs, halts;
-static int var_apfs, apfs_mounts, ramfs_mounts, raw_open, cam_vol_unlinks, mg_cache_unlinks;
+static int var_apfs, var_on_flash, apfs_mounts, ramfs_mounts, raw_open, cam_vol_unlinks, mg_cache_unlinks;
 static unsigned long long var_bytes = 104ULL << 30;
 static int unexpected(void) { assert(!"unexpected host filesystem/process operation"); return -1; }
 static int fake_mount(const char *type, const char *path, int flags, void *data) {
@@ -119,6 +119,7 @@ static int fake_sysctlbyname(const char *name, void *old, size_t *oldlen, void *
 STUBS = r'''
 static void show_system(void) {}
 static void restore_var(void) { restores++; }
+static void baseband_images(void) { assert(var_on_flash == (var_apfs && !mount_error)); }
 static void test_files(void) {}
 static void test_writable(void) {}
 static void test_memory(void) {}
@@ -198,7 +199,7 @@ def main():
                       + function(mounts, 'static int\nvar_is_apfs(void)')
                       + function(mounts, 'static int\nmount_writable(void)'))
     startup = init[init.index('\tshow_system();'):]
-    source = PRELUDE + mount_function + STUBS + '\nstatic int startup(void) {\n' + startup + SCENARIOS
+    source = PRELUDE + mount_function + STUBS + '\nstatic int startup(void) {\nvar_on_flash = 0;\n' + startup + SCENARIOS
     compiler = shlex.split(os.environ.get('CC', 'clang'))
     mutations = {
         'mount failure falls through to seed': ('\tif (!ok) {\n\t\treturn 0;\n\t}', ''),

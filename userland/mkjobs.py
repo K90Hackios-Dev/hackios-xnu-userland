@@ -332,6 +332,16 @@ for label in labels:
     if label == 'com.apple.timed':
         job['RunAtLoad'] = True
         job['KeepAlive'] = {'SuccessfulExit': False}
+    if label == 'com.apple.mobile.lockdown':
+        # Preferences uses the Unix socket. Without both inherited IP sockets
+        # 23G90 lockdownd creates its own wildcard listeners.
+        sockets = job['Sockets']
+        if set(sockets) != {'MyUnixSocket', 'MyIPv4Socket', 'MyIPv6Socket'}:
+            raise ValueError('unexpected lockdownd socket layout')
+        sockets['MyIPv4Socket']['SockNodeName'] = '127.0.0.1'
+        sockets['MyIPv6Socket']['SockNodeName'] = '::1'
+        for key in ('RemoteServices', 'LaunchEvents', 'RunAtLoad'):
+            job.pop(key, None)
     with open(f'{dest}/{label}.plist', 'wb') as f:
         plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
     program = job.get('Program') or job['ProgramArguments'][0]

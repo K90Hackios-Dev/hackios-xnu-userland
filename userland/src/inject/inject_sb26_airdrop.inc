@@ -137,6 +137,12 @@ install_airdrop_hooks(Class cls)
         orig_airdrop_init = (id (*)(id, SEL))method_getImplementation(m_init);
         method_setImplementation(m_init, (IMP)sb26_airdrop_init);
     }
+    /* The interface can appear after SpringBoard loads Sharing. Keep the
+     * early init guard, but let sharingd own visibility on AWDL boots. */
+    if (sb26_boot_arg_present("wifi_awdl=1")) {
+        airdrop_done = 1;
+        return;
+    }
     Method m_avail = class_getInstanceMethod(cls, sel_registerName("isAirDropAvailable"));
     if (m_avail) {
         method_setImplementation(m_avail, (IMP)sb26_airdrop_is_available);

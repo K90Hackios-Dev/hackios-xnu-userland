@@ -29,6 +29,10 @@ git submodule update --init --recursive
 
 iOS 26 的 Metal 驱动在内核仓库的 `tools/userland-driver/`。根盘、Metal 驱动与 AIR 库的打包由顶层工作区的 `tools/k90auto/` 完成，见顶层 [k90auto 说明](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/tools/k90auto/README.md)；Mesa 的 iOS 交叉构建见顶层 [Mesa 26.2.5 移植层](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/mesa-rebase-2026-10.md)。
 
+默认构建保留原版 `lockdownd` 的本机套接字，供设置读取和保存设备名称。两个 TCP 监听只绑定回环地址。设置 `JOBS` 自选任务时，按需加入 `com.apple.mobile.lockdown`。
+
+Wi-Fi 构建包含 `wifid` 和按需启动的 `wifip2pd`。桌面载荷默认使用 `wifi_awdl=1`，隔空投送接收范围由系统服务管理。`WIFID=0` 同时省去这两个 Wi-Fi 服务。
+
 ## 3. 许可证
 
 - 仓库不含 iOS 文件。系统盘在使用者自己的机器上由 `ios26/fetch.sh` 从 IPSW 取出。
