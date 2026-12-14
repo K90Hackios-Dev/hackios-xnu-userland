@@ -1075,7 +1075,7 @@ register_iris_videotoolbox_decoders(void)
 #ifndef IRIS_VT_HOST_TEST
 #include "vcphevc_register.inc"
 
-#ifdef ANNIBALE_OPENH264
+#ifdef ANNIBALE_AVC
 extern OSStatus annibale_register_avc(bool mirroring);
 #endif
 
@@ -1083,9 +1083,9 @@ __attribute__((constructor))
 static void
 iris_plugin_init(void)
 {
-#ifdef ANNIBALE_OPENH264
+#ifdef ANNIBALE_AVC
 	bool mirroring = !strcmp(getprogname(), "airplayd");
-	iris_plugin_log("iris_vt: OpenH264 registration status %d\n", (int)annibale_register_avc(mirroring));
+	iris_plugin_log("iris_vt: AVC registration status %d\n", (int)annibale_register_avc(mirroring));
 	if (mirroring) return;
 #endif
 	register_iris_videotoolbox_decoders();
