@@ -284,12 +284,20 @@ OSStatus create(CMVideoCodecType type, CFAllocatorRef allocator, CFTypeRef *out)
 }
 }
 
-extern "C" OSStatus annibale_register_avc(void)
+extern "C" OSStatus annibale_register_avc(bool mirroring)
 {
     @autoreleasepool {
         NSDictionary *info = @{@"CMClassImplementationID":@"org.hackios.avc.openh264",
             (id)kVTVideoEncoder_EncoderNameKey:@"OpenH264", (id)kVTVideoEncoder_Rating:@90,
             (id)kVTVideoEncoder_IsHardwareAccelerated:@NO, (id)kVTVideoEncoder_AllowSandboxedEncode:@YES};
-        return VTRegisterVideoEncoderWithInfo(kCMVideoCodecType_H264, (CFDictionaryRef)info, create);
+        OSStatus status = VTRegisterVideoEncoderWithInfo(kCMVideoCodecType_H264, (CFDictionaryRef)info, create);
+        if (!status && mirroring) {
+            // The 23G90 ftvc passthrough selects the legacy H.264 encoder for AirPlay.
+            // Select AVC only in this process, without changing the persistent domain.
+            NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:@"com.apple.coremedia"];
+            [defaults registerDefaults:@{@"wirelessdisplay_encoder_codec_type":@"avc1"}];
+            [defaults release];
+        }
+        return status;
     }
 }

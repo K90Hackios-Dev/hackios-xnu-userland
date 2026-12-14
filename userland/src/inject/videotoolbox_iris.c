@@ -1076,21 +1076,23 @@ register_iris_videotoolbox_decoders(void)
 #include "vcphevc_register.inc"
 
 #ifdef ANNIBALE_OPENH264
-extern OSStatus annibale_register_avc(void);
+extern OSStatus annibale_register_avc(bool mirroring);
 #endif
 
 __attribute__((constructor))
 static void
 iris_plugin_init(void)
 {
+#ifdef ANNIBALE_OPENH264
+	bool mirroring = !strcmp(getprogname(), "airplayd");
+	iris_plugin_log("iris_vt: OpenH264 registration status %d\n", (int)annibale_register_avc(mirroring));
+	if (mirroring) return;
+#endif
 	register_iris_videotoolbox_decoders();
 	const char *missing = NULL;
 	int st = annibale_register_vcphevc_encoder(&missing);
 	if (missing == NULL) {
 		iris_plugin_log("iris_vt: registered VCPHEVC software encoder for 'hvc1' (%d)\n", st);
 	}
-#ifdef ANNIBALE_OPENH264
-	iris_plugin_log("iris_vt: OpenH264 registration status %d\n", (int)annibale_register_avc());
-#endif
 }
 #endif

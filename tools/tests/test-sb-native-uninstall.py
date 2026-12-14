@@ -146,8 +146,6 @@ static void sb26_install_layer_dump(void) { layer_calls++; }
 static void sb26_install_rate(uintptr_t slide) { (void)slide; rate_calls++; }
 static void install_powerdown_hooks(void) { power_calls++; }
 static void install_airdrop_hooks(Class c) { (void)c; }
-static void install_screen_mirroring_hooks(Class c) { (void)c; }
-static void install_mru_mirroring_hooks(Class c) { (void)c; }
 static void install_calendar_icon_hooks(Class c) { (void)c; }
 '''
 
