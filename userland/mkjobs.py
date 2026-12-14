@@ -159,7 +159,7 @@ DENY = ('watchdog', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'softwareupdate',
         'datamigrator', 'backupd', 'thermalmonitord', 'keybagd', 'nfcd', 'biometrickitd', 'pearld',
         'obliterat', 'storage_mounter', 'com.apple.fud', 'sepd', 'seputil', 'ReportCrash',
         'lockdown', 'audio', 'jetsamproperties',
-        'purplebuddy', 'restore', 'usb', 'accessoryd',
+        'purplebuddy', 'restore', 'usb', 'dockaccessoryd',
         'mobileassetd', 'bird',
         # these start, crash and are asked for again, over and over. (aggregated, which was among them, is where
         # iOS 16 keeps its power log -- com.apple.powerlog.plxpclogger.xpc and the rest -- that Settings > Battery
@@ -371,6 +371,19 @@ if rest:
         retained = {}
         if events.get('com.apple.xpc.activity'):
             retained['com.apple.xpc.activity'] = events['com.apple.xpc.activity']
+        # On 23G90 accessoryd owns the iAP2 transport. Leave USB and NFC
+        # matching off while preserving the stock wireless CarPlay triggers.
+        if label == 'com.apple.accessoryd' and 'com.apple.accessoryd.btServiceMatching' in events:
+            retained['com.apple.accessoryd.btServiceMatching'] = events['com.apple.accessoryd.btServiceMatching']
+        if label == 'com.apple.carkitd':
+            connections = events.get('com.apple.bluetooth.connections', {})
+            if 'CarPlay' in connections:
+                retained['com.apple.bluetooth.connections'] = {'CarPlay': connections['CarPlay']}
+        if label in ('com.apple.carkitd', 'com.apple.caraccessoryd'):
+            notifications = events.get('com.apple.notifyd.matching', {})
+            attached = 'com.apple.carkit.carplay-attached'
+            if attached in notifications:
+                retained['com.apple.notifyd.matching'] = {attached: notifications[attached]}
         # nsurlsessiond uses this event to wake weatherd for its background sessions.
         if label == 'com.apple.weatherd' and events.get('com.apple.nsurlsessiond-events'):
             retained['com.apple.nsurlsessiond-events'] = events['com.apple.nsurlsessiond-events']

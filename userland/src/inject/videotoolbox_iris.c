@@ -1075,6 +1075,10 @@ register_iris_videotoolbox_decoders(void)
 #ifndef IRIS_VT_HOST_TEST
 #include "vcphevc_register.inc"
 
+#ifdef ANNIBALE_OPENH264
+extern OSStatus annibale_register_avc(void);
+#endif
+
 __attribute__((constructor))
 static void
 iris_plugin_init(void)
@@ -1085,5 +1089,8 @@ iris_plugin_init(void)
 	if (missing == NULL) {
 		iris_plugin_log("iris_vt: registered VCPHEVC software encoder for 'hvc1' (%d)\n", st);
 	}
+#ifdef ANNIBALE_OPENH264
+	iris_plugin_log("iris_vt: OpenH264 registration status %d\n", (int)annibale_register_avc());
+#endif
 }
 #endif
