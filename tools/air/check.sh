@@ -29,8 +29,34 @@ for f in "${LIBS[@]}"; do
 	[ -f "$f" ] || { echo "check.sh: missing $f"; exit 1; }
 done
 
-AIR2NIR=$ROOT/build/mesa-host/build/src/compiler/air/air2nir
-[ -x "$AIR2NIR" ] || { echo "check.sh: run tools/air/mk-host.sh first"; exit 1; }
+if [ -n "${AIR2NIR:-}" ]; then
+	:
+elif [ -x "$ROOT/build/mesa-host/build/src/compiler/air/air2nir" ]; then
+	AIR2NIR=$ROOT/build/mesa-host/build/src/compiler/air/air2nir
+elif [ -x "$ROOT/build/mesa-host-replay/air2nir" ]; then
+	AIR2NIR=$ROOT/build/mesa-host-replay/air2nir
+else
+	echo "check.sh: run tools/air/mk-host.sh first"; exit 1
+fi
+export AIR2NIR
+
+if [ -z "${AIR_RUN:-}" ]; then
+	if [ -x "$ROOT/build/mesa-host/build/src/gallium/drivers/freedreno/air_run" ]; then
+		AIR_RUN=$ROOT/build/mesa-host/build/src/gallium/drivers/freedreno/air_run
+	elif [ -x "$ROOT/build/mesa-host-replay/air_run" ]; then
+		AIR_RUN=$ROOT/build/mesa-host-replay/air_run
+	fi
+fi
+export AIR_RUN
+
+if [ -z "${AIR_METAL_TEST:-}" ]; then
+	if [ -x "$ROOT/build/mesa-host/build/src/gallium/drivers/freedreno/air_metal_test" ]; then
+		AIR_METAL_TEST=$ROOT/build/mesa-host/build/src/gallium/drivers/freedreno/air_metal_test
+	elif [ -x "$ROOT/build/mesa-host-replay/air_metal_test" ]; then
+		AIR_METAL_TEST=$ROOT/build/mesa-host-replay/air_metal_test
+	fi
+fi
+export AIR_METAL_TEST
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -168,7 +194,7 @@ echo "== Metal's packed 16-bit colour formats: which field became which channel"
 # field of all ones is exactly 1.0, so there is no rounding in the expectation. What it
 # cannot decide is Apple's convention -- see air_metal.c's format table and the last line
 # this prints.
-AMT=$ROOT/build/mesa-host/build/src/gallium/drivers/freedreno/air_metal_test
+AMT=${AIR_METAL_TEST:-$ROOT/build/mesa-host/build/src/gallium/drivers/freedreno/air_metal_test}
 if [ -x "$AMT" ]; then
 	"$AMT" --pixel-formats \
 		"$IOS/rootfs/System/Library/Extensions/AppleMetalGLRenderer.bundle/default.metallib" \
@@ -215,6 +241,36 @@ else
 	echo "check.sh: no air_metal_test, so blending is unchecked"
 	blend_rc=1
 fi
+
+echo
+echo "== dual-source blending, with a fragment that really writes index(1)"
+# The ordinary shader has no second output and must refuse Source1 factors. This probe
+# declares [[color(0), index(1)]], so the same table must instead serve those factors
+# and match Metal's equation exactly.
+"$ROOT/tools/air/blenddualcheck.sh" 2>&1 |
+	grep -a -E '^blend: (FAIL|WRONG|NOT REFUSED|[0-9]+ (cases|way)|the expectations|what each|nothing here)|^blend:   [^ ]' |
+	tail -14
+blenddual_rc=${PIPESTATUS[0]}
+
+echo
+echo "== the disabled viewport transform, as window-space pixels"
+# Metal's private setViewportTransformEnabled:NO is GLD's framebuffer-blit path. The
+# positions are framebuffer pixels, the homogeneous divide and clip-space clipping are
+# off, the fourth component is the interpolation reciprocal, and the viewport rectangle
+# still clips x/y. windowspacecheck.sh prices the divide mistake by putting the scissor
+# where a divided rectangle no longer reaches, and the missing viewport clip by cutting
+# that scissor down to two columns.
+"$ROOT/tools/air/windowspacecheck.sh" 2>&1 | tail -8
+windowspace_rc=${PIPESTATUS[0]}
+
+echo
+echo "== multisample resolve, in ordinary and y-inverted row order"
+# GLD's private resolve selector carries a yInvert bit. resolvecheck.sh fills a
+# four-sample texture with a coordinate probe and resolves it both ways on llvmpipe:
+# the ordinary result is the control, and the inverted result must reverse the row
+# sequence. softpipe cannot run this because it refuses multisample formats.
+"$ROOT/tools/air/resolvecheck.sh" 2>&1 | tail -14
+resolve_rc=${PIPESTATUS[0]}
 
 echo
 echo "== the lowerings done by hand, against LLVM on this processor"
@@ -335,5 +391,6 @@ IOS="$IOS" python3 "$ROOT/tools/air/metalcheck.py" --newest 2>&1 | tail -28
 metal_rc=${PIPESTATUS[0]}
 
 exit $((reader_rc | cpu_rc | intrin_rc | ffma_rc | run_rc | atomic_rc | texop_rc | samp_rc \
-	| pixfmt_rc | blend_rc | lowering_rc | fbfetch_rc | vattr_rc | argbuf_rc \
-	| argbufrun_rc | threadgroup_rc | lib_rc | metal_rc))
+	| pixfmt_rc | blend_rc | blenddual_rc | lowering_rc | fbfetch_rc | vattr_rc \
+	| argbuf_rc | argbufrun_rc | threadgroup_rc | lib_rc | metal_rc | windowspace_rc \
+	| resolve_rc))

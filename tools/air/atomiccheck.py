@@ -339,13 +339,17 @@ def main(argv):
     print("atomiccheck: %d threads each incremented once and were given a distinct"
           % THREADS)
     print("atomiccheck: predecessor count, 0 to %d, so no update was lost" % (THREADS - 1))
-    if "softpipe" in screen or "software" in screen:
+    if "softpipe" in screen:
         print("atomiccheck: the two barriers are really under test here: softpipe advances its")
         print("atomiccheck: invocations in groups of four, so with the barrier made a no-op")
         print("atomiccheck: every thread sees 4 of 16 increments and this says so.")
-        print("atomiccheck: ATOMICITY still is not tested. Softpipe applies a group's atomic")
-        print("atomiccheck: lane by lane, so it cannot lose an update however the lowering is")
-        print("atomiccheck: written. That needs the GPU, where sixteen threads really do race.")
+    elif "llvmpipe" in screen:
+        print("atomiccheck: the two barriers exercise llvmpipe's coroutine lowering across")
+        print("atomiccheck: the workgroup; the dispatch crashes before running when that path")
+        print("atomiccheck: is given a compute shader without its control-barrier interface bit.")
+    if "softpipe" in screen or "llvmpipe" in screen:
+        print("atomiccheck: ATOMICITY still is not tested on this software rasterizer. That")
+        print("atomiccheck: needs the GPU, where sixteen threads really do race.")
     if keep:
         print("atomiccheck: kept in %s" % d)
     return 0

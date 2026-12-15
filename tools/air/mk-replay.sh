@@ -23,7 +23,7 @@ command -v llvm-config >/dev/null || { echo "Add LLVM's bin directory to PATH" >
 actual=$(shasum -a 256 "$archive")
 [ "${actual%% *}" = "$SHA" ] || { echo "Incorrect Mesa source archive: $archive" >&2; exit 1; }
 
-patches=("$ROOT/tools/mesa/air-frontend.patch" "$ROOT/tools/mesa/rebase-26/"*"-nir-"*.patch)
+patches=("$ROOT/tools/mesa/air-frontend.patch" "$ROOT/tools/mesa/rebase-26/"*"-nir-"*.patch "$ROOT/tools/mesa/rebase-26/0036-window-space-position.patch")
 stamp=$(cat "$0" "${patches[@]}" | shasum -a 256 | cut -c1-16)
 src="$B/mesa-$VERSION-$stamp"
 if [ ! -d "$src" ]; then
@@ -45,6 +45,15 @@ executable(tool, source,
   dependencies : [dep_m, idep_air, idep_mesautil, driver_swrast],
   link_with : [libgallium, libgalliumvl_stub, libws_null], build_by_default : false)
 endforeach
+
+libannibaleair = shared_library('annibaleair', '../compiler/air/air_metal.c',
+  include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux,
+                         inc_gallium_winsys, inc_gallium_winsys_sw, inc_gallium_drivers],
+  dependencies : [dep_m, idep_air, idep_mesautil, driver_swrast],
+  link_with : [libgallium, libgalliumvl_stub, libws_null], build_by_default : false)
+executable('air_metal_test', '../compiler/air/air_metal_test.c',
+  include_directories : include_directories('../compiler/air'),
+  link_with : [libannibaleair], build_by_default : false)
 MESON
     mv "$tree" "$src"
 fi
@@ -55,10 +64,11 @@ if [ ! -f "$build/build.ninja" ]; then
         -Dglx=disabled -Degl=disabled -Dllvm=enabled -Dlibunwind=disabled \
         -Dvideo-codecs= -Dgallium-va=disabled -Dglvnd=disabled
 fi
-ninja -C "$build" src/compiler/air/air2nir src/gallium/air_run src/gallium/air_vertex
+ninja -C "$build" src/compiler/air/air2nir src/gallium/air_run src/gallium/air_vertex src/gallium/air_metal_test
 ln -sfn "$build/src/compiler/air/air2nir" "$B/air2nir"
 ln -sfn "$build/src/gallium/air_run" "$B/air_run"
 ln -sfn "$build/src/gallium/air_vertex" "$B/air_vertex"
+ln -sfn "$build/src/gallium/air_metal_test" "$B/air_metal_test"
 if [ "$(uname -s)" = Darwin ]; then
     xcrun clang -fobjc-arc -framework Foundation -framework Metal \
         "$ROOT/tools/air/vertex-metal.m" -o "$B/vertex-metal"

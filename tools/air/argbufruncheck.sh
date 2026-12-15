@@ -32,15 +32,32 @@
 # argument buffer at all (0 of 456).
 set -u
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
-TEST=${AIR_METAL_TEST:-$ROOT/build/mesa-host/build/src/gallium/drivers/freedreno/air_metal_test}
+if [ -n "${AIR_METAL_TEST:-}" ]; then
+	TEST=$AIR_METAL_TEST
+elif [ -x "$ROOT/build/mesa-host-replay/air_metal_test" ]; then
+	TEST=$ROOT/build/mesa-host-replay/air_metal_test
+else
+	TEST=$ROOT/build/mesa-host/build/src/gallium/drivers/freedreno/air_metal_test
+fi
 [ -x "$TEST" ] || { echo "argbufruncheck.sh: run tools/air/mk-host.sh first"; exit 1; }
-command -v llvm-as > /dev/null || { echo "argbufruncheck.sh: no llvm-as"; exit 1; }
+if [ -n "${LLVM_AS:-}" ]; then
+	AS=$LLVM_AS
+elif command -v llvm-as >/dev/null 2>&1; then
+	AS=$(command -v llvm-as)
+elif [ -x /opt/homebrew/opt/llvm/bin/llvm-as ]; then
+	AS=/opt/homebrew/opt/llvm/bin/llvm-as
+elif [ -x /usr/local/opt/llvm/bin/llvm-as ]; then
+	AS=/usr/local/opt/llvm/bin/llvm-as
+else
+	echo "argbufruncheck.sh: no llvm-as"
+	exit 1
+fi
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 for m in argbuf_set argbuf_direct; do
-	llvm-as -o "$WORK/$m.bc" "$ROOT/tools/air/$m.ll" || {
+	"$AS" -o "$WORK/$m.bc" "$ROOT/tools/air/$m.ll" || {
 		echo "argbufruncheck.sh: llvm-as would not assemble $m.ll"
 		exit 1
 	}

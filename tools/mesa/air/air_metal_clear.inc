@@ -16,30 +16,38 @@ resolve_color_attachments(struct pipe_context *pipe, const struct rwa_draw *draw
        * storeAction 4, another pixel format) is skipped rather than refused. */
       if (from->nr_samples <= 1)
          continue;
-      if (into->first_level != 0) {
-         say(why, why_size, "the resolve texture of colour attachment %u is a view from "
-                            "level %u, and a resolve here writes level 0", i,
-             into->first_level);
-         return -1;
-      }
-      if (into->res->nr_samples > 1 || into->res->width0 != from->width0 ||
-          into->res->height0 != from->height0 ||
-          into->res->format != from->format) {
+      unsigned width = draw->color[i]->shape.width;
+      unsigned height = draw->color[i]->shape.height;
+      if (into->res->nr_samples > 1 || into->shape.width != width ||
+          into->shape.height != height ||
+          texture_format(into) != texture_format(draw->color[i])) {
          say(why, why_size, "the resolve texture of colour attachment %u is %ux%u of "
                             "format %u with %u samples, and the attachment is %ux%u "
-                            "of format %u with %u", i, into->res->width0,
-             into->res->height0, into->res->format, into->res->nr_samples,
-             from->width0, from->height0, from->format, from->nr_samples);
+                            "of format %u with %u", i, into->shape.width,
+             into->shape.height, into->shape.pixel_format, into->res->nr_samples,
+             width, height, draw->color[i]->shape.pixel_format, from->nr_samples);
          return -1;
+      }
+      /* GLD's yInvert resolve variant means the destination's row order is the source's
+       * reverse. Gallium spells a flipped read as a negative source height whose y is the
+       * one-past-end coordinate, the same form the state tracker emits for a reverse blit.
+       */
+      int src_y = 0;
+      int src_height = (int)height;
+      if ((draw->resolve_yinvert_mask & (1u << i)) != 0) {
+         src_y = (int)height;
+         src_height = -(int)height;
       }
       texture_written(into);
       pipe->blit(pipe, &(struct pipe_blit_info){
-         .src = { .resource = from, .level = 0, .format = from->format,
-                  .box = { .x = 0, .y = 0, .z = 0, .width = (int)from->width0,
-                           .height = (int)from->height0, .depth = 1 } },
-         .dst = { .resource = into->res, .level = 0, .format = into->res->format,
-                  .box = { .x = 0, .y = 0, .z = 0, .width = (int)into->res->width0,
-                           .height = (int)into->res->height0, .depth = 1 } },
+         .src = { .resource = from, .level = draw->color[i]->first_level,
+                  .format = texture_format(draw->color[i]),
+                  .box = { .x = 0, .y = src_y, .z = (int)draw->color[i]->first_layer,
+                           .width = (int)width, .height = src_height, .depth = 1 } },
+         .dst = { .resource = into->res, .level = into->first_level,
+                  .format = texture_format(into),
+                  .box = { .x = 0, .y = 0, .z = (int)into->first_layer,
+                           .width = (int)width, .height = (int)height, .depth = 1 } },
          .mask = PIPE_MASK_RGBA,
          .filter = PIPE_TEX_FILTER_NEAREST,
       });

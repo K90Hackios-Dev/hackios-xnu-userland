@@ -26,11 +26,16 @@ trap 'rm -rf "$WORK"' EXIT
 # -a throughout: a module whose string constants print a raw NUL would make GNU
 # grep treat its own input as binary, and `grep -v` would then drop every line --
 # a reader check that silently compares nothing against nothing and passes.
+drop_attributes() {
+	python3 -c 'import re, sys; sys.stdout.buffer.write(re.sub(rb"\b(?:noalias|readonly|readnone|writeonly|writable|nocapture|nonnull|immarg|zeroext|signext|noundef|nofree|nosync|nest|returned|inreg|initializes|allocalign|allocptr|dead_on_unwind|nocallback|willreturn|norecurse|nounwind|speculatable|mustprogress)\b", b"", sys.stdin.buffer.read()))'
+}
+
 filter() {
 	grep -av '^;' |
 		grep -av '^attributes #' |
 		grep -av '^source_filename' |
-		sed -E -e 's/ #[0-9]+//g' -e 's/^(define|declare) (dso_local |dllexport |hidden |protected )*/\1 /' -e 's/(captures|dereferenceable|dereferenceable_or_null|align|range|elementtype|byval|byref|sret|inalloca|preallocated|alignstack|allocsize)\([^)]*\)//g' -e 's/\b(noalias|readonly|readnone|writeonly|writable|nocapture|nonnull|immarg|zeroext|signext|noundef|nofree|nosync|nest|returned|inreg|initializes|allocalign|allocptr|dead_on_unwind|nocallback|willreturn|norecurse|nounwind|speculatable|mustprogress)\b//g' -e 's/ align [0-9]+ (%|@)/ \1/g' -e 's/  +/ /g; s/ +$//; s/\( /(/g; s/ \)/)/g; s/ ,/,/g; s/\(,/(/g' |
+		drop_attributes |
+		sed -E -e 's/ #[0-9]+//g' -e 's/^(define|declare) (dso_local |dllexport |hidden |protected )*/\1 /' -e 's/(captures|dereferenceable|dereferenceable_or_null|align|range|elementtype|byval|byref|sret|inalloca|preallocated|alignstack|allocsize)\([^)]*\)//g' -e 's/ "air-buffer-no-alias"//g' -e 's/  +/ /g' -e 's/ align [0-9]+ (%|@)/ \1/g' -e 's/ +$//; s/\( /(/g; s/ \)/)/g; s/ ,/,/g; s/\(,/(/g' |
 		grep -av '^ *$'
 }
 

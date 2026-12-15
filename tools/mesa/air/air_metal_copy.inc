@@ -379,7 +379,7 @@ rwa_texture_rotate(struct rwa_texture *logical, struct rwa_texture *storage,
    void **cso = &device->rotation_csos[load];
    if (!*cso) {
       nir_shader *nir = rotation_shader(device->nir_options, load);
-      finalize_for_gallium(nir, device->screen);
+      finalize_for_gallium(nir, device->screen, device->software);
       struct pipe_compute_state state = {.ir_type = PIPE_SHADER_IR_NIR, .prog = nir};
       *cso = pipe->create_compute_state(pipe, &state);
       if (!*cso) {

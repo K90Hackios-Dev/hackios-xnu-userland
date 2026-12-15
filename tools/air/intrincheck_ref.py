@@ -19,6 +19,129 @@ def f16(x):
         return math.copysign(float("inf"), x)
 
 
+def to_bf16_bits(x):
+    """x as a bfloat16 bit pattern, rounded to nearest-even from float32."""
+    bits = to_f32_bits(f32(x))
+    if bits & 0x7F800000 == 0x7F800000 and bits & 0x007FFFFF:
+        # Apple canonicalizes a converted NaN to the positive quiet NaN.
+        return 0x7FC0
+    out = (bits >> 16) & 0xFFFF
+    low = bits & 0xFFFF
+    if low > 0x8000 or (low == 0x8000 and out & 1):
+        out = (out + 1) & 0xFFFF
+    return out
+
+
+def bf16(x):
+    """x rounded once to bfloat16, represented in the float32 superset."""
+    return struct.unpack("<f", struct.pack("<I", to_bf16_bits(x) << 16))[0]
+
+
+def bf16_from_int_bits(x):
+    """An integer converted directly to bfloat16 bits, rounded once."""
+    if x == 0:
+        return 0
+    sign = 0x8000 if x < 0 else 0
+    ax = abs(x)
+    exp = ax.bit_length() - 1
+    if exp >= 7:
+        shift = exp - 7
+        q = ax >> shift
+        remainder = ax - (q << shift)
+        half = 1 << (shift - 1) if shift else 0
+        if shift and (remainder > half or (remainder == half and q & 1)):
+            q += 1
+        if q == 256:
+            q >>= 1
+            exp += 1
+    else:
+        q = ax << (7 - exp)
+    return sign | ((exp + 127) << 7) | (q & 0x7f)
+
+
+def fp8_format(name):
+    """The FP8 encoding named by an air.convert type part, or None."""
+    if name.startswith("v"):
+        i = 1
+        while i < len(name) and name[i].isdigit():
+            i += 1
+        name = name[i:]
+    if name == "f8e4m3fn":
+        return "e4m3fn"
+    if name == "f8e4m3":
+        return "e4m3"
+    if name == "f8e5m2":
+        return "e5m2"
+    return None
+
+
+def fp8_from_bits(bits, fmt):
+    """Decode one FP8 bit pattern into a Python float."""
+    bits &= 0xff
+    sign = -1.0 if bits & 0x80 else 1.0
+    if fmt in ("e4m3", "e4m3fn"):
+        exp = (bits >> 3) & 0xf
+        mant = bits & 7
+        if fmt == "e4m3fn":
+            if exp == 0xf and mant == 7:
+                return float("nan")
+        elif exp == 0xf:
+            if mant:
+                return float("nan")
+            return math.copysign(float("inf"), sign)
+        if exp == 0:
+            return sign * math.ldexp(mant / 8.0, -6)
+        return sign * math.ldexp(1.0 + mant / 8.0, exp - 7)
+    exp = (bits >> 2) & 0x1f
+    mant = bits & 3
+    if exp == 0x1f:
+        if mant:
+            return float("nan")
+        return math.copysign(float("inf"), sign)
+    if exp == 0:
+        return sign * math.ldexp(mant / 4.0, -14)
+    return sign * math.ldexp(1.0 + mant / 4.0, exp - 15)
+
+
+def fp8_to_bits(x, fmt):
+    """Encode one float as FP8, round-to-nearest-even and without saturation."""
+    if math.isnan(x):
+        return {"e4m3": 0x7c, "e4m3fn": 0x7f, "e5m2": 0x7e}[fmt]
+    bits = to_f32_bits(f32(x))
+    sign = 0x80 if bits & 0x80000000 else 0
+    if math.isinf(x):
+        return sign | {"e4m3": 0x78, "e4m3fn": 0x7f, "e5m2": 0x7c}[fmt]
+    ax = abs(f32(x))
+    if fmt == "e4m3fn":
+        if ax > 464.0:
+            return sign | 0x7f
+        mant_bits, bias, stored = 3, 7, 0x7f
+    elif fmt == "e4m3":
+        if ax >= 248.0:
+            return sign | 0x78
+        mant_bits, bias, stored = 3, 7, 0x7f
+    else:
+        if ax >= 61440.0:
+            return sign | 0x7c
+        mant_bits, bias, stored = 2, 15, 0x7f
+    if ax == 0.0:
+        return sign
+
+    # Enumerating 128 positive bit patterns keeps the denormal boundary and
+    # the round-to-nearest-even tie rule exact without a second floating-point
+    # rounding implementation here.
+    best = 0
+    best_key = None
+    for cand in range(0, stored + 1):
+        y = fp8_from_bits(cand, fmt)
+        if math.isnan(y) or math.isinf(y):
+            continue
+        key = (abs(ax - y), cand & 1, cand)
+        if best_key is None or key < best_key:
+            best, best_key = cand, key
+    return sign | best
+
+
 def f64(x):
     """x as the shader's `double` holds it, which is what a Python float is."""
     return float(x)
@@ -40,6 +163,12 @@ def same_float(g, exp, rty):
     two numbers after rounding both to a type neither of them is -- which
     would have made air.floor.f64 agree with half its mantissa thrown away.
     """
+    if rty == "bfloat":
+        if not isinstance(g, int):
+            return False
+        if math.isnan(exp):
+            return (g & 0x7F80) == 0x7F80 and (g & 0x7F) != 0
+        return g == to_bf16_bits(exp)
     if math.isnan(g) and math.isnan(exp):
         return True
     if rty == "double":
@@ -533,9 +662,10 @@ def ref_elementwise(op, args, argtys, signed):
     # AT THE RESULT'S OWN PRECISION. `f32` for a double would round the answer
     # to 24 bits of mantissa and then compare it with a shader that kept 53,
     # which is how air.floor.f64 would have "agreed" about something else.
-    ROUND = f16 if bty == "half" else f64 if bty == "double" else f32
+    ROUND = (f16 if bty == "half" else bf16 if bty == "bfloat"
+             else f64 if bty == "double" else f32)
     nargs, fn, exact = OPS[op]
-    rounded = [ROUND(v) if parse_type(ty)[0] in ("half", "float") else v
+    rounded = [ROUND(v) if parse_type(ty)[0] in ("half", "float", "bfloat") else v
                for ty, v in zip(argtys, args)]
     return ROUND(fn(*rounded))
 
@@ -555,6 +685,35 @@ def ref_convert(name, retty, srcty, v):
     dk, sk = parts[2], parts[4]
     dbase, _ = parse_type(retty)
     sbase, _ = parse_type(srcty)
+    df8 = fp8_format(parts[3])
+    sf8 = fp8_format(parts[5])
+
+    if sf8:
+        x = fp8_from_bits(wrap(v, 8, False), sf8)
+        if df8:
+            return fp8_to_bits(x, df8)
+        if dbase == "i1":
+            return wrap(1 if x != 0.0 else 0, 1, dk == "s")
+        if dbase in ("half", "float", "bfloat"):
+            return (f16(x) if dbase == "half" else bf16(x) if dbase == "bfloat"
+                    else f32(x))
+        if math.isnan(x) or math.isinf(x):
+            raise ValueError("not defined")
+        w = int(dbase[1:])
+        t = math.trunc(x)
+        lo, hi = ((-(1 << (w - 1)), (1 << (w - 1)) - 1) if dk == "s"
+                  else (0, (1 << w) - 1))
+        if t < lo or t > hi:
+            raise ValueError("outside the destination's range")
+        return wrap(t, w, dk == "s")
+
+    if df8:
+        if sbase in ("half", "float", "bfloat"):
+            x = (f16(v) if sbase == "half" else bf16(v) if sbase == "bfloat"
+                 else f32(v))
+        else:
+            x = wrap(v, int(sbase[1:]), sk == "s")
+        return fp8_to_bits(x, df8)
 
     if dbase == "i1":
         # A BOOL DESTINATION IS NOT A CONVERSION, and this reference used to
@@ -585,16 +744,18 @@ def ref_convert(name, retty, srcty, v):
         # 688f5de's own commit message records check.sh still reading
         # "intrincheck 71/0" with that commit's f2u1 fix already in -- so an
         # expectation nobody had ever folded had no reason to be right.
-        if sbase in ("half", "float"):
-            x = f16(v) if sbase == "half" else f32(v)
+        if sbase in ("half", "float", "bfloat"):
+            x = (f16(v) if sbase == "half" else bf16(v) if sbase == "bfloat"
+                 else f32(v))
             truth = x != 0.0          # a NaN is true, as `fcmp une` makes it
         else:
             truth = wrap(v, int(sbase[1:]), sk == "s") != 0
         return wrap(1 if truth else 0, 1, dk == "s")
 
-    if sbase in ("half", "float"):
-        x = f16(v) if sbase == "half" else f32(v)
-        if dbase in ("half", "float"):
+    if sbase in ("half", "float", "bfloat"):
+        x = (f16(v) if sbase == "half" else bf16(v) if sbase == "bfloat"
+             else f32(v))
+        if dbase in ("half", "float", "bfloat"):
             # FLOAT -> FLOAT, which this branch used to fall straight through
             # into the float -> int code below and crash in it: `int("alf")`
             # for a `half` destination, `int("loat")` for a `float` one. Every
@@ -610,7 +771,8 @@ def ref_convert(name, retty, srcty, v):
             # exact widening one way, round-to-nearest-even the other. An
             # infinity and a NaN pass through, and f16() turns an overflow
             # into the infinity f32 -> f16 must produce.
-            return f16(x) if dbase == "half" else f32(x)
+            return (f16(x) if dbase == "half" else bf16(x) if dbase == "bfloat"
+                    else f32(x))
         # float -> int: Metal truncates toward zero. Out of the destination's
         # range it is undefined, in C and in the MSL specification both, so
         # those are not cases.
@@ -626,9 +788,10 @@ def ref_convert(name, retty, srcty, v):
 
     w = int(sbase[1:])
     x = wrap(v, w, sk == "s")
-    if dbase in ("half", "float"):
+    if dbase in ("half", "float", "bfloat"):
         # int -> float, rounded once to the destination's precision
-        return f16(x) if dbase == "half" else f32(x)
+        return (f16(x) if dbase == "half" else bf16_from_int_bits(x) if dbase == "bfloat"
+                else f32(x))
     return wrap(x, int(dbase[1:]), dk == "s")
 
 
@@ -662,7 +825,7 @@ def reference(family, op, name, args, argtys, retty, signed):
         # the same 320: f16 arithmetic itself, llc on this processor through
         # the half `fmul`/`fadd` bodies of airdefs.py, and air2nir's folder.
         # The reference was the only one of the four that said otherwise.
-        rnd = f16 if rty == "half" else f32
+        rnd = f16 if rty == "half" else bf16 if rty == "bfloat" else f32
         n = parse_type(argtys[0])[1]
         acc = 0.0
         for k in range(n):

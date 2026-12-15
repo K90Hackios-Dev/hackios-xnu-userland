@@ -442,22 +442,38 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    }
    if (render->filter_count && !bind_filter_offsets(render, draw, why, why_size))
       return -1;
+   /* ir3's PNTC replacement is already the orientation Metal produces with
+    * pointCoordYFlipEnabled set. A pass with the flag clear therefore needs the
+    * shader-level inverse, not a pass with the flag set.
+    */
+   bool point_yflip = !draw->point_coord_yflip_enabled && render->uses_point_coord;
    void *fragment_cso = render->fs_cso;
+   if (point_yflip && !(fyuv.mask || fyuv.rgb2p)) {
+      if (!render->pointflip_fs_cso) {
+         render->pointflip_fs_cso = make_stage_cso(device, render->fragment_nir,
+                                                   &render->finfo, NULL, true,
+                                                   why, why_size);
+         if (!render->pointflip_fs_cso)
+            return -1;
+      }
+      fragment_cso = render->pointflip_fs_cso;
+   }
    if (fyuv.mask || fyuv.rgb2p) {
-      if (!render->yuv_fs_cso || memcmp(&fyuv, &render->yuv, sizeof(fyuv)) != 0) {
+      unsigned slot = point_yflip ? 1 : 0;
+      if (!render->yuv_fs_cso[slot] || memcmp(&fyuv, &render->yuv[slot], sizeof(fyuv)) != 0) {
          void *variant = make_stage_cso(device, render->fragment_nir, &render->finfo,
-                                         &fyuv, why, why_size);
+                                         &fyuv, point_yflip, why, why_size);
          if (!variant)
             return -1;
-         if (render->yuv_fs_cso) {
+         if (render->yuv_fs_cso[slot]) {
             state_forget(device);
             pipe->bind_fs_state(pipe, NULL);
-            pipe->delete_fs_state(pipe, render->yuv_fs_cso);
+            pipe->delete_fs_state(pipe, render->yuv_fs_cso[slot]);
          }
-         render->yuv_fs_cso = variant;
-         render->yuv = fyuv;
+         render->yuv_fs_cso[slot] = variant;
+         render->yuv[slot] = fyuv;
       }
-      fragment_cso = render->yuv_fs_cso;
+      fragment_cso = render->yuv_fs_cso[slot];
    }
 
    /* The framebuffer, from the caller's own textures. A surface is plain value data
@@ -517,6 +533,14 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    float znear = draw->depth_range ? draw->depth_range[0] : 0.0f;
    float zfar = draw->depth_range ? draw->depth_range[1] : 1.0f;
+   /* GLD has already folded OpenGL's [-1, 1] depth mapping into the viewport it passes:
+    * AppleMetalGLRenderer's initial shared viewport state is zscale 0.5 and ztranslate
+    * 0.5, and its setViewport: call forwards exactly those coefficients. The pass flag
+    * selects only the clip volume in the rasterizer state; applying the half-range
+    * mapping again would map z = 0 to 0.75 instead of 0.5.
+    */
+   float zscale = zfar - znear;
+   float ztranslate = znear;
    /* Preserve the viewport transform outside the attachment. The framebuffer and scissor
     * clip rasterization; clipping this rectangle would rescale the vertex positions. */
    float vx = 0.0f, vy = 0.0f, vw = (float)w, vh = (float)h;
@@ -526,7 +550,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       vw = draw->viewport[2];
       vh = draw->viewport[3];
    }
-   state_viewport(device, &(struct pipe_viewport_state){
+   struct pipe_viewport_state viewport = {
       /* The y scale is NEGATIVE, and that is Metal's rule rather than a convention picked
        * here. Metal's render-target origin is the top left and its NDC y points up, so clip
        * y = +1 belongs in memory row 0; a positive y scale puts clip y = -1 there, which is
@@ -541,8 +565,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        *
        * The rectangle goes in the same two numbers: with the y scale negative, its translate
        * is the row of clip y = +1, which is the rectangle's TOP edge plus half its height. */
-      .scale = { vw / 2.0f, -(vh / 2.0f), zfar - znear },
-      .translate = { vx + vw / 2.0f, vy + vh / 2.0f, znear } });
+      .scale = { vw / 2.0f, -(vh / 2.0f), zscale },
+      .translate = { vx + vw / 2.0f, vy + vh / 2.0f, ztranslate } };
+   state_viewport(device, &viewport);
 
    /* Metal keeps the reference value on the encoder and not in the state object, so it
     * is set per draw. Gallium's is one byte per face, which is the stencil buffer's
@@ -563,24 +588,59 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * scissor is minx/miny/maxx/maxy from the attachment's top left, with maxx and maxy
     * exclusive. Scissor enable is part of the rasterizer state, so it is turned on with the
     * rectangle and off without one -- the render's own rasterizer state does not clip.
+    *
+    * A disabled viewport transform still clips x/y to the viewport rectangle on native Metal,
+    * even when the encoder's scissor is explicitly larger; z is unclipped. Gallium's
+    * window-space position bypasses that clip together with the transform, so the viewport
+    * half is folded into the effective scissor here. GLD's blit rectangles are integral;
+    * for a fractional viewport this integer scissor is necessarily the pixel-granular
+    * approximation of a geometric clip.
     */
+   struct pipe_scissor_state clip = {
+      .minx = 0, .miny = 0, .maxx = w, .maxy = h,
+   };
+   bool clip_enabled = false;
    if (draw->scissor != NULL) {
-      state_scissor(device, &(struct pipe_scissor_state){
-         .minx = (unsigned)CLAMP((float)draw->scissor[0], 0.0f, (float)w),
-         .miny = (unsigned)CLAMP((float)draw->scissor[1], 0.0f, (float)h),
-         .maxx = (unsigned)CLAMP((float)(draw->scissor[0] + draw->scissor[2]), 0.0f, (float)w),
-         .maxy = (unsigned)CLAMP((float)(draw->scissor[1] + draw->scissor[3]), 0.0f, (float)h) });
+      clip.minx = (unsigned)CLAMP((float)draw->scissor[0], 0.0f, (float)w);
+      clip.miny = (unsigned)CLAMP((float)draw->scissor[1], 0.0f, (float)h);
+      clip.maxx = (unsigned)CLAMP((float)(draw->scissor[0] + draw->scissor[2]), 0.0f, (float)w);
+      clip.maxy = (unsigned)CLAMP((float)(draw->scissor[1] + draw->scissor[3]), 0.0f, (float)h);
+      clip_enabled = true;
    }
+   if (draw->viewport_transform_disabled) {
+      unsigned vp_minx = (unsigned)CLAMP(vx, 0.0f, (float)w);
+      unsigned vp_miny = (unsigned)CLAMP(vy, 0.0f, (float)h);
+      unsigned vp_maxx = (unsigned)CLAMP(vx + vw, 0.0f, (float)w);
+      unsigned vp_maxy = (unsigned)CLAMP(vy + vh, 0.0f, (float)h);
+      if (vp_minx != 0 || vp_miny != 0 || vp_maxx != w || vp_maxy != h) {
+         clip.minx = MAX2(clip.minx, vp_minx);
+         clip.miny = MAX2(clip.miny, vp_miny);
+         clip.maxx = MIN2(clip.maxx, vp_maxx);
+         clip.maxy = MIN2(clip.maxy, vp_maxy);
+         clip_enabled = true;
+      }
+   }
+   if (clip.maxx < clip.minx)
+      clip.maxx = clip.minx;
+   if (clip.maxy < clip.miny)
+      clip.maxy = clip.miny;
+   if (clip_enabled)
+      state_scissor(device, &clip);
    /* The caller's depth/stencil state, or the pipeline's zeroed one, which is Metal's
     * behaviour with no MTLDepthStencilState set: no test and no write. A pass without a
     * depth/stencil attachment also takes the zeroed one: Metal skips both tests there,
     * while freedreno's batch_draw_tracking reads pfb->zsbuf.texture whenever the bound
     * state enables either test (MapKit's snapshot service crashed on that NULL).
     */
-   state_objects(device, render->blend,
-                 draw->depth_stencil && draw->depth ? draw->depth_stencil->cso : render->dsa,
-                 draw->scissor != NULL ? render->rast_scissor : render->rast,
-                 render->vs_cso, fragment_cso);
+   bool provoking_last = draw->provoking_vertex_mode == 1;
+   unsigned pass_gl = draw->pass_opengl_mode_enabled ? 1 : 0;
+   void *rast = render->rast[pass_gl][provoking_last ? 1 : 0][clip_enabled ? 1 : 0];
+   void *depth_cso = alpha_state_for_draw(render, draw, why, why_size);
+   if (!depth_cso)
+      return -1;
+   void *vs_cso = draw->viewport_transform_disabled && render->vs_window_cso
+                     ? render->vs_window_cso : render->vs_cso;
+   state_objects(device, render->blend, depth_cso, rast, vs_cso, fragment_cso);
 
    /*
     * The vertex state, bound on BOTH paths and never NULL.
@@ -692,7 +752,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       struct pipe_draw_info info = {
          .mode = prim, .index_bounds_valid = true,
          .index_size = (uint16_t)index_size,
-         .primitive_restart = index_size != 0,
+         .primitive_restart = index_size != 0 && draw->primitive_restart_mode != 1,
          .restart_index = index_size == 2 ? 0xffffu : 0xffffffffu,
          .min_index = min_index, .max_index = max_index,
          .instance_count = instances,

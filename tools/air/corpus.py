@@ -312,10 +312,14 @@ def main():
 
     out.append("## Modules that call no `air.*` at all\n")
     no_pct = (100.0 * len(no_intrinsics) / total) if total else 0.0
-    out.append("%d of %d (%.0f%%), of which %d translate and %s compile through ir3.\n" % (
-        len(no_intrinsics), total, no_pct,
-        sum(1 for r in no_intrinsics if r.get("translate") == "ok"),
-        ir3_cell(no_intrinsics)))
+    translated_plain = sum(1 for r in no_intrinsics if r.get("translate") == "ok")
+    if ir3_state == "skipped":
+        out.append("%d of %d (%.0f%%), of which %d translate; ir3 compilation is skipped "
+                   "for those %d on this host.\n" %
+                   (len(no_intrinsics), total, no_pct, translated_plain, translated_plain))
+    else:
+        out.append("%d of %d (%.0f%%), of which %d translate and %s compile through ir3.\n" % (
+            len(no_intrinsics), total, no_pct, translated_plain, ir3_cell(no_intrinsics)))
 
     if reasons:
         out.append("## What is not handled yet, by how many modules it stops\n")

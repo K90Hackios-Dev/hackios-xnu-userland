@@ -712,6 +712,14 @@ def draw_section(path):
 
 import metalcheck_sweep as _metalcheck_sweep
 
+RE_DA = _metalcheck_sweep.RE_DA
+RE_DA_TOTAL = _metalcheck_sweep.RE_DA_TOTAL
+
+
+def sweep_library(path):
+    _metalcheck_sweep.bind(globals())
+    return _metalcheck_sweep.sweep_library(path)
+
 
 def drawall_section(path, library_hint):
     _metalcheck_sweep.bind(globals())

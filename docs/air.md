@@ -4,6 +4,15 @@ This document preserves upstream AIR design notes and iOS 16.5 (20F66) measureme
 
 K90 uses iOS 26 and Mesa 26.2.5. See the workspace [architecture overview](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/plan/architecture.md), [Mesa 26.x notes](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/mesa-rebase-2026-10.md), and the kernel repository's [Metal driver](https://github.com/iola1999/hackios-xnu-kernel/tree/k90-port/tools/userland-driver). Current app and device results are tracked in the [experience and performance audit](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/backlog/experience-and-performance.md).
 
+**K90 regression update, 15 December 2026.** The current host suite is the one used for the OpenGL ES renderer repair, and it supersedes the old iOS 16.5 pass counts below when describing this tree.
+
+- `intrincheck` compared 584 exactly defined operations over 352,752 cases with 0 differences; 8 more operations agreed on every case they claim, with 44 high-ratio `fmod` cases set aside by name.
+- The softpipe run stage compared 188 exactly defined operations over 4,216 cases with 0 differences.
+- Normal blending passed 26/26 drawn cases and 8/8 named refusals. Dual-source blending passed 27/27 drawn cases and 7/7 named refusals.
+- The window-space probe and the y-inverted 4× MSAA resolve probe passed.
+- The vocabulary is still incomplete: 46 of 268 libraries could not be read, so operations declared only in those libraries are absent and this run establishes nothing about them.
+- The corpus translation count remains 321/456 because 135 modules are `air.visible` library functions. The offline ir3 compiler is skipped on Mesa 26.x rather than counted as a pass.
+
 This is the compiler third of running Metal on the Adreno of this port: a translator from Apple's
 shader bitcode (AIR, the contents of a `.metallib`) to Mesa's NIR, so that ir3 — the same compiler
 that already runs the port's OpenGL ES through freedreno — turns Metal shaders into Adreno code.
@@ -1617,6 +1626,21 @@ branch is a branch on poison by LLVM's own rule for `fptoui float to i1`. So it 
 rule, which MSL inherits — the lowering had it right and this check's own reference had it wrong
 (section 4, item 4).
 
+#### `air.convert` semantics, as the current suite checks them
+
+`air.convert.<dst sign>.<dst type>.<src sign>.<src type>` carries four independent facts. The source sign says how an integer input is read, the destination sign says how an integer result is read, and vector forms apply the same rule component by component.
+
+- Float to float is one rounding at the destination precision. Widening is exact, narrowing rounds to nearest-even, and the infinite/NaN class is preserved subject to the bfloat16 canonicalisation below; an overflow in a narrowing conversion produces the destination infinity.
+- Float to integer truncates toward zero. NaN, infinity and values outside the destination range are undefined, so the reference does not turn them into test cases.
+- Integer to float rounds once at the destination precision. The f32 discriminators are `16777217` and `16777219`; the f16 discriminators are `2049` and `2051`. They separate round-to-nearest-even from truncation and from half-away-from-zero.
+- Integer to bfloat16 must also round once, directly at bfloat16 precision. Widening through f32 would round twice: `16842753` (`2^24 + 65537`) lands on a bfloat16 midpoint after the f32 rounding and picks the wrong neighbour. The pool keeps this value near the end because `--cases N` preserves the first N inputs.
+- A bool destination is an elementwise comparison `x != 0`, including NaN as true. This applies to scalar and vector bool destinations. It is the C/MSL rule and the shape Apple's own bitcode expects when the result feeds `br i1`.
+- A converted bfloat16 NaN is canonicalised to the positive quiet-NaN bit pattern `0x7fc0`.
+- FP8 conversions distinguish E4M3FN, IEEE-like E4M3 and E5M2. E4M3FN has finite values through 448 and no infinity; plain E4M3 keeps infinity and ends finite at 240; E5M2 follows the wider IEEE-like exponent range. Conversion rounds to nearest-even without saturation, and NaN uses the positive canonical encoding of the destination format.
+- Integer to integer sign- or zero-extends on widening according to the source sign. Narrowing keeps the low bits, and the destination sign determines how the result is interpreted.
+
+The implementation of these rules lives in `tools/mesa/air/air_intrinsics.c` and `tools/mesa/air/air_convert.inc`; the independent reference and input pools live in `tools/air/intrincheck_ref.py` and `tools/air/intrincheck.py`. The ordering of the pools is part of the contract because device suites use `--cases N` to bound runtime. Sorting or prepending values can remove the midpoint cases that make a rounding test meaningful.
+
 Still unimplemented, and now known by name rather than by surprise: the inverse and hyperbolic
 trigonometry (`acos`, `asin`, `atan`, `acosh`, `asinh`, `atanh`, `cosh`, `sinh`, `tanh`),
 `sincos` (two results from one call), `hadd`, `rhadd`, `mad_hi`, `mad_sat`, `any_msb`/`all_msb`,
@@ -2790,31 +2814,13 @@ an unhandled metadata key), so "features not yet handled" is a ranked list, not 
   `MTLColorWriteMaskString` (`0x181b08754`) tests bit 3 for "R" and bit 0 for "A", which *is* the
   reversal, read out of the framework that defines it.
 
-  **The check is differential and it prices the ways of being wrong**: `air_metal_test
-  --draw-blend`, a stage of `check.sh`. A known translucent source over a known destination, 25
-  configurations, and for each one the answer is computed beside what **six named mistakes** would
-  have produced — the factors exchanged, premultiplied read as straight alpha, the alpha half taken
-  from the RGB half and the reverse, the factor table cast, the write mask cast. Every input is a
-  dyadic rational, so the float cases are compared with `==`; the one case in the display's own
-  `BGRA8Unorm` is compared in **bytes** against softpipe's own `float_to_ubyte`, whose rounding is a
-  bit trick that disagrees with `(int)(f * 255 + 0.5f)` at 128 of the 255 tie points. **25 of 25
-  give the arithmetic exactly, 9 of 9 refusals fire by name, and every one of the six mistakes is
-  distinguished by at least two cases** — the run fails if any mistake is distinguished by none,
-  because a check that cannot fail for the right reason is the thing this project keeps relearning.
+  **The check is differential and it prices the ways of being wrong**: `air_metal_test --draw-blend`, a stage of `check.sh`. A known translucent source over a known destination is drawn in 26 configurations, and each answer is computed beside what **seven named mistakes** would have produced: the factors exchanged, premultiplied read as straight alpha, the alpha half taken from the RGB half and the reverse, the factor table cast, the write mask cast, and blending omitted entirely. Every input is a dyadic rational, so the float cases are compared with `==`; the one case in the display's own `BGRA8Unorm` is compared in **bytes** against softpipe's own `float_to_ubyte`, whose rounding is a bit trick that disagrees with `(int)(f * 255 + 0.5f)` at 128 of the 255 tie points.
 
-  **Five things are refused by name rather than drawn.** Metal's four blend-colour factors (the
-  colour is encoder state, `-setBlendColorRed:`, and this contract has nowhere to carry it, so the
-  blend would be against the zero a Gallium context starts with and the layer would *vanish*); the
-  four Source1 factors (dual-source needs a second fragment output at `[[color(0), index(1)]]`,
-  which neither this contract nor this frontend has — the gap is ours, not a6xx's, which reports
-  one dual-source target); `SourceAlphaSaturated` as an *alpha* factor only, where GL defines the
-  factor as 1 and Metal's one equation gives `min(As, 1 - Ad)`; `Min` or `Max` with any factor
-  other than One, where Metal multiplies by the factors first and GL ignores them, and softpipe and
-  `fd6_blend.cc` do different things with what survives; and blending on a pure-integer attachment.
-  Not one of those appears in any of Apple's 1079 pipelines, so the refusals cost the home screen
-  nothing. Every one is written *here* and not left to the driver below, because `fd_blend_factor`
-  ends in `DBG("invalid blend factor"); return 0` — and 0 is `FACTOR_ZERO`, so freedreno answers an
-  unrecognised factor by making the term disappear, with no diagnostic in an ordinary build.
+  - Ordinary mode: **26 of 26** give the arithmetic exactly and **8 of 8** refusals fire by name.
+  - Dual-source mode: `blenddualcheck.sh` assembles `tools/air/blend_dualsource_fragment.ll`, whose fragment writes `[[color(0), index(1)]]`, and runs `--draw-blend-dual`. **27 of 27** give the arithmetic exactly and **7 of 7** remaining refusals fire by name.
+  - Every one of the seven mistakes is distinguished by at least two cases. The run fails if any mistake is distinguished by none, because a check that cannot fail for the right reason is the thing this project keeps relearning.
+
+  **The remaining refusals are narrow.** Metal's blend-colour factors are served: the colour is encoder state, `-setBlendColorRed:` is encoded into `rwa_draw.blend_color`, and the test reads it through Gallium's constant-colour factors. The Source1 factors are served when the fragment function declares the matching `[[color(n), index(1)]]` output and the screen exposes that dual-source render target; a pipeline that asks for Source1 without that output, or beyond the screen's dual-source count, is refused by name. `SourceAlphaSaturated` is refused as an *alpha* factor only, where GL defines the factor as 1 and Metal's one equation gives `min(As, 1 - Ad)`; `Min` or `Max` is refused with any factor other than One, where Metal multiplies by the factors first and GL ignores them, and softpipe and `fd6_blend.cc` do different things with what survives; blending on a pure-integer attachment is refused because the equation has no agreed integer meaning. None of those remaining forms appears in any of Apple's 1079 pipelines. Every refusal is written *here* and not left to the driver below, because `fd_blend_factor` ends in `DBG("invalid blend factor"); return 0` — and 0 is `FACTOR_ZERO`, so freedreno answers an unrecognised factor by making the term disappear, with no diagnostic in an ordinary build.
 
   **And then the device said it in its own words.** `logs/080121-run.log` is a boot with these
   fields in the driver, and the descriptors the window server passes are now counted rather than
@@ -2825,7 +2831,7 @@ an unhandled metadata key), so "features not yet handled" is a ranked list, not 
   other field is non-zero; **106** lines for *attachment 1* with `writeMask 0x0`, the
   multiple-attachment shape that makes `independent_blend_enable` load-bearing (5 pipelines came
   back `writes 0x000000f0`, attachment 0 writing nothing and attachment 1 writing RGBA, so the bit
-  went on); 6 of One/One; and from SpringBoard a `rgb 4/1`. **Not one of the nine refusals fired in
+  went on); 6 of One/One; and from SpringBoard a `rgb 4/1`. **No refusal fired in
   the whole boot**, which is what the archive predicted. 240 attachment lines over 127 pipelines,
   64 of those attachments blending.
 

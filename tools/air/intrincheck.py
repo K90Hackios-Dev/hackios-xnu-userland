@@ -48,6 +48,7 @@ usage: intrincheck.py [-v] [--decls FILE] [OP ...]           fold it, exhaustive
        intrincheck.py --check DIR RUN.LOG                    judge what the runner printed
 """
 
+import concurrent.futures
 import json
 import math
 import os
@@ -63,6 +64,7 @@ AIR2NIR = os.environ.get(
 )
 
 from intrincheck_ref import *  # noqa: F401,F403
+from intrincheck_lane import comp_batches, lanes_per_comp, unlane  # noqa: F401
 
 # ---------------------------------------------------------------------------
 # how a result is carried back through a four-lane render target
@@ -83,69 +85,25 @@ from intrincheck_ref import *  # noqa: F401,F403
 # what it measures is worse than no instrument: this one accused the compiler.
 
 
-def lanes_per_comp(bty):
-    """32-bit render-target lanes one component of type `bty` occupies.
-
-    A `double` is here for the same reason an `i64` is, and it was NOT: the
-    generated shader put a double straight into a <4 x float> and llvm-as said
-    so -- "'%c0' defined with type 'double' but expected 'float'" -- which was
-    reported as `2 could not be built or did not fold`, a REFUSED row whose
-    reason was a formatting mistake in this harness and nothing about the
-    frontend. The frontend is fine: air.floor.f64(0x1.ccccccccccccdp+0) folds
-    to 0x3FF0000000000000, exactly 1.0. So a double is carried as its two
-    32-bit halves through an int4 target and put back together by unlane,
-    exactly as an i64 is, and compared at 64 bits by same_float.
-    """
-    return 2 if bty in ("i64", "double") else 1
+def fold_job(job):
+    """Fold one generated shader in its own temporary directory."""
+    d, name, argtys, retty, batch, sign, rcomps = job
+    with tempfile.TemporaryDirectory(prefix="intrincheck-job.") as td:
+        got, err = emit(d, name, argtys, retty, batch, td, sign, rcomps)
+    return rcomps, batch, got, err
 
 
-def comp_batches(retty):
-    """[(components, cases per shader)]: how to split a result over shaders.
-
-    A four-lane target holds `4 // lanes_per_comp` components, so a v4i64
-    result does not fit in one shader at all and its components are split over
-    two. Returning the split rather than assuming one shader per case is what
-    keeps a component from being silently dropped -- the packing below cuts
-    the lane list to four, so a v4i64 would have had components 2 and 3
-    quietly never measured.
-    """
-    bty, rn = parse_type(retty)
-    lanes = lanes_per_comp(bty)
-    per_group = max(1, 4 // lanes)
-    out = []
-    for k in range(0, rn, per_group):
-        comps = list(range(k, min(k + per_group, rn)))
-        out.append((comps, max(1, 4 // (lanes * len(comps)))))
-    return out
+_fold_pool = None
 
 
-def unlane(flat, ncases, comps, bty, signed):
-    """The four lanes of one shader's target, back as [[component]] per case.
-
-    `flat` holds the lanes as they were printed: a float for a float target,
-    an unsigned 32-bit word for an integer one.
-    """
-    lanes = lanes_per_comp(bty)
-    out = []
-    for i in range(ncases):
-        row = []
-        for p in range(len(comps)):
-            base = (i * len(comps) + p) * lanes
-            if base + lanes > len(flat):
-                return None          # a short row is the caller's to report
-            if lanes == 2:
-                bits = ((flat[base] & 0xFFFFFFFF)
-                        | ((flat[base + 1] & 0xFFFFFFFF) << 32))
-                if bty == "double":
-                    row.append(struct.unpack("<d", struct.pack("<Q", bits))[0])
-                else:
-                    row.append(wrap(bits, 64, bool(signed)))
-            elif isinstance(flat[base], float):
-                row.append(flat[base])
-            else:
-                row.append(wrap(flat[base], 32, bool(signed)))
-        out.append(row)
-    return out
+def fold_jobs(jobs):
+    """Fold one operation's shaders with worker processes kept across operations."""
+    if len(jobs) <= 1:
+        return [fold_job(j) for j in jobs]
+    global _fold_pool
+    if _fold_pool is None:
+        _fold_pool = concurrent.futures.ProcessPoolExecutor(max_workers=8)
+    return _fold_pool.map(fold_job, jobs)
 
 
 def not_run_at_all(why):
@@ -180,21 +138,29 @@ def collect_declarations(libs):
     unread = []
     for lib in libs:
         try:
-            q = subprocess.run([AIR2NIR, "--ll", lib], capture_output=True)
+            with tempfile.TemporaryFile() as err:
+                q = subprocess.Popen([AIR2NIR, "--ll", lib], stdout=subprocess.PIPE,
+                                     stderr=err, text=True, errors="replace")
+                assert q.stdout is not None
+                lines = []
+                for line in q.stdout:
+                    if line.startswith("declare ") and ("@air." in line or
+                            re.search(r"@llvm\.(fmuladd|fabs)\.", line)):
+                        line = re.sub(r"\s+local_unnamed_addr.*$", "", line)
+                        line = re.sub(r"\s+#\d+$", "", line)
+                        lines.append(line.strip())
+                rc = q.wait()
+                err.seek(0)
+                err_text = err.read().decode("utf-8", "replace")
         except OSError as e:
             unread.append((lib, str(e)))
             continue
-        if q.returncode:
-            err = q.stderr.decode("utf-8", "replace").strip().splitlines()
-            unread.append((lib, "exit %d%s" % (q.returncode,
-                                               ": " + err[-1] if err else "")))
+        if rc:
+            err_lines = err_text.strip().splitlines()
+            unread.append((lib, "exit %d%s" % (rc,
+                                               ": " + err_lines[-1] if err_lines else "")))
             continue
-        for line in q.stdout.decode("utf-8", "replace").splitlines():
-            if line.startswith("declare ") and ("@air." in line or
-                    re.search(r"@llvm\.(fmuladd|fabs)\.", line)):
-                line = re.sub(r"\s+local_unnamed_addr.*$", "", line)
-                line = re.sub(r"\s+#\d+$", "", line)
-                out.add(line.strip())
+        out.update(lines)
     return sorted(out), unread
 
 
@@ -290,6 +256,8 @@ def slot_bytes(bty, v):
         b = (struct.pack("<H", 0x7C00 if h > 0 else 0xFC00) if math.isinf(h)
              else struct.pack("<e", h))
         return b + b"\0\0"
+    if bty == "bfloat":
+        return struct.pack("<H", to_bf16_bits(v)) + b"\0\0"
     if bty == "double":
         return struct.pack("<d", v)
     w = int(bty[1:])
@@ -394,6 +362,10 @@ def emit_buffered(decl, name, argtys, retty, cases, signed, rcomps=None):
             if rty == "half" and outty == "float":
                 lines.append("  %%f%d_%d = fpext half %s to float" % (i, k, s_))
                 slots.append("%%f%d_%d" % (i, k))
+            elif rty == "bfloat" and outty == "i32":
+                lines.append("  %%b%d_%d = bitcast bfloat %s to i16" % (i, k, s_))
+                lines.append("  %%f%d_%d = zext i16 %%b%d_%d to i32" % (i, k, i, k))
+                slots.append("%%f%d_%d" % (i, k))
             elif rty in ("i1", "i8", "i16") and outty == "i32":
                 lines.append("  %%f%d_%d = %s %s %s to i32"
                              % (i, k, "sext" if signed else "zext", rty, s_))
@@ -435,6 +407,8 @@ def fconst(ty, x):
         bits = (0x7C00 if v > 0 else 0xFC00) if math.isinf(v) else \
             struct.unpack("<H", struct.pack("<e", v))[0]
         return "half 0xH%04X" % bits
+    if ty == "bfloat":
+        return "bfloat 0xR%04X" % to_bf16_bits(x)
     if ty == "double":
         return "double 0x%016X" % struct.unpack("<Q", struct.pack("<d", x))[0]
     raise ValueError(ty)
@@ -446,7 +420,8 @@ def iconst(ty, x):
 
 
 def const(ty, x):
-    return fconst(ty, x) if ty in ("float", "half", "double") else iconst(ty, x)
+    return (fconst(ty, x) if ty in ("float", "half", "double", "bfloat")
+            else iconst(ty, x))
 
 
 def emit(decl, name, argtys, retty, cases, tmp, signed, rcomps=None):
@@ -489,6 +464,10 @@ def emit(decl, name, argtys, retty, cases, tmp, signed, rcomps=None):
             if rty == "half":
                 lines.append("  %%f%d_%d = fpext half %s to float" % (i, k, s_))
                 slots.append("%%f%d_%d" % (i, k))
+            elif rty == "bfloat":
+                lines.append("  %%b%d_%d = bitcast bfloat %s to i16" % (i, k, s_))
+                lines.append("  %%f%d_%d = zext i16 %%b%d_%d to i32" % (i, k, i, k))
+                slots.append("%%f%d_%d" % (i, k))
             elif rty in ("i1", "i8", "i16") and outty == "i32":
                 # sext for a signed result: the render target is read back as
                 # an unsigned 32-bit word, so a zero-extended -1 would come
@@ -525,10 +504,16 @@ def emit(decl, name, argtys, retty, cases, tmp, signed, rcomps=None):
     bc = os.path.join(tmp, "ic.bc")
     with open(ll, "w") as f:
         f.write(src)
-    q = subprocess.run(["llvm-as", "-o", bc, ll], capture_output=True)
+    try:
+        q = subprocess.run(["llvm-as", "-o", bc, ll], capture_output=True)
+    except OSError as e:
+        return None, "llvm-as: " + str(e)
     if q.returncode:
         return None, "llvm-as: " + q.stderr.decode().strip().splitlines()[0]
-    q = subprocess.run([AIR2NIR, "--eval", bc], capture_output=True)
+    try:
+        q = subprocess.run([AIR2NIR, "--eval", bc], capture_output=True)
+    except OSError as e:
+        return None, "air2nir: " + str(e)
     for line in q.stdout.decode().splitlines():
         m = re.match(r"\s+out\s+(.*)$", line)
         if m:
@@ -634,9 +619,20 @@ FEW_INTS = [0, 1, -1, 7, -32768, 32767, 2147483647, -2147483648]
 # discriminator for each: 0 for sanity, -1 for a whole-ulp f32 difference,
 # 16777219 for the f32 rule, 2051 for the f16 rule.
 CONV_INTS = [0, -1, 16777219, 2051, 16777217, 2049, 2048, 16777215,
-             2147483647, 1, 7, -32768, 32767, -2147483648]
+             2147483647, 1, 7, -32768, 32767, -2147483648,
+             # 2^24 + 65537: integer -> bfloat16 must round once. Through
+             # f32 it lands on a midpoint and picks the wrong neighbour.
+             16842753]
 FEW_INTS2 = [1, -1, 0, 7]
 FEW_DOT = [0.0, 1.0, -1.0, 2.0, -4.0, 0.5, -0.25, 8.0]
+CONV_FLOATS_EXTRA = [464.0, -464.0, 465.0, -465.0,
+                     # IEEE-like E4M3 overflows at half way between 240 and
+                     # the would-be 256; E4M3FN continues finite to 448.
+                     247.0, -247.0, 248.0, -248.0, 256.0, -256.0,
+                     448.0, -448.0,
+                     61440.0, -61440.0, 59392.0, -59392.0,
+                     2.0 ** -10, 3.0 * 2.0 ** -10,
+                     2.0 ** -17, 3.0 * 2.0 ** -17]
 
 
 def pool_for(ty, family, few=False, nth=0):
@@ -655,10 +651,15 @@ def pool_for(ty, family, few=False, nth=0):
             # values and two, so an appended value is unreachable there, and
             # one operand of this shape decides a comparison.
             if bty == "i64" and nth == 0:
-                return FEW_INTS + I64S
+                out = FEW_INTS + I64S
+                if family == "convert":
+                    out += [(1 << 54) + (1 << 46) + 1]
+                return out
             return FEW_INTS if nth == 0 else FEW_INTS2
         if family == "dot":
             return FEW_DOT
+        if family == "convert" and bty == "float" and nth == 0:
+            return FEW_FLOATS + CONV_FLOATS_EXTRA
         return FEW_FLOATS if nth == 0 else FEW_FLOATS2
     return pool_for_full(ty, family)
 
@@ -676,13 +677,19 @@ def pool_for_full(ty, family):
         # and widening it would grow the whole exhaustive grid for one question
         # that belongs to one family.
         if family == "convert" and bty == "i32":
-            return INTS + [16777215, 16777217, 16777219, 2048, 2049, 2051]
+            return INTS + [16777215, 16777217, 16777219, 2048, 2049, 2051,
+                           16842753]
         # see I64S: every value of INTS fits in 32 bits, so without these the
         # 64-bit operations are never asked a question a 32-bit answer gets
         # wrong
         if bty == "i64":
-            return INTS + I64S
+            out = INTS + I64S
+            if family == "convert":
+                out = out + [(1 << 54) + (1 << 46) + 1]
+            return out
         return INTS
+    if family == "convert" and bty == "float":
+        return FLOATS + CONV_FLOATS_EXTRA
     return DOT_FLOATS if family == "dot" else FLOATS
 
 
@@ -866,9 +873,15 @@ def main(argv):
 
     if run_here:
         # the same modules, drawn by whatever screen air_run opens -- softpipe
-        # here, the Adreno on the phone
+        # here, the Adreno on the phone. A host run never reaches the Adreno:
+        # --emit is the path carried there. nir_to_tgsi has no narrow registers,
+        # so do not even build those modules here; executing one can kill the
+        # runner before check_log has a chance to set the declaration aside.
+        _intrincheck_suite.bind(globals())
+        run_arith = [row for row in arith
+                     if not _intrincheck_suite.is_narrow(row[1], row[2])]
         d = tempfile.mkdtemp(prefix="intrincheck.run.")
-        if emit_suite(arith, d, want, verbose, few, ncases):
+        if emit_suite(run_arith, d, want, verbose, few, ncases):
             return 1
         log = os.path.join(d, "run.log")
         air_run = os.environ.get("AIR_RUN", os.path.join(
@@ -878,13 +891,14 @@ def main(argv):
             return 1
         with open(log, "w") as f:
             q = subprocess.run(["sh", os.path.join(d, "run.sh")],
-                               env=dict(os.environ, AIR_RUN=air_run),
+                               env=dict(os.environ, AIR_RUN=air_run,
+                                        AIR_RUN_SCREEN=os.environ.get(
+                                            "GALLIUM_DRIVER", "softpipe")),
                                stdout=f, stderr=subprocess.STDOUT)
         if q.returncode:
             print("intrincheck: run.sh exited %d" % q.returncode, file=sys.stderr)
         return check_log(d, log, verbose)
 
-    tmp = tempfile.mkdtemp(prefix="intrincheck.")
     exact_ok = exact_bad = approx = refused = denorm = notnormal = 0
     total_cases = 0
     # cases the reference declined, by the reason it gave: {why: {name: count}}
@@ -910,87 +924,89 @@ def main(argv):
         # which result components go in one shader, and how many cases fit
         # beside them in a four-lane render target. One group for everything
         # but an i64 result, whose components take two lanes each.
+        jobs = []
         for rcomps, per_shader in comp_batches(retty):
-            if bad is None:
-                break
             for k in range(0, len(cases), per_shader):
                 batch = cases[k:k + per_shader]
-                got, err = emit(d, name, argtys, retty, batch, tmp, sign, rcomps)
-                if got is None:
-                    refused += 1
-                    print("REFUSED %-34s %s" % (name, err))
-                    bad = None
-                    break
-                for j, args in enumerate(batch):
-                    try:
-                        expv = reference(family, plain, name, args, argtys, retty,
-                                         True if sign is None else sign)
-                    except Undecided as why:
-                        per = declined.setdefault(str(why), {})
-                        per[name] = per.get(name, 0) + 1
-                        continue
-                    except (ValueError, OverflowError, ZeroDivisionError) as why:
-                        # A case the reference has no answer for -- out of the
-                        # destination's range, outside a domain -- and NOT a
-                        # case that passed. It used to be a bare `continue`,
-                        # which is the same quiet subtraction from the total
-                        # that this file has been bitten by three times: a
-                        # declaration can lose most of its cases this way and
-                        # still read "agrees on every case".
-                        per = noanswer.setdefault(str(why) or type(why).__name__, {})
-                        per[name] = per.get(name, 0) + 1
-                        continue
-                    for p, c in enumerate(rcomps):
-                        exp = expv[c]
-                        # Apple compiles with air.compile.denorms_disable, so a
-                        # denormal result is allowed to be flushed to zero and
-                        # this check has nothing to say about it. ldexp is the
-                        # only operation here that reaches one from normal inputs.
-                        #
-                        # ldexp also loses an overflow. NIR's constant expression
-                        # for it is
-                        #
-                        #     dst = ldexpf(src0, src1);
-                        #     /* flush denormals to zero. */
-                        #     if (!isnormal(dst)) dst = copysignf(0.0f, src0);
-                        #
-                        # and !isnormal is true of an infinity as well as of a
-                        # denormal, so ldexp(0.5, 32767) folds to 0 where Metal,
-                        # OpenCL and C all say +inf. The comment names denormals;
-                        # the condition catches more than it means to. That is
-                        # Mesa's to fix and not this frontend's to work around, so
-                        # those cases are left out here and written down in
-                        # docs/air.md instead.
-                        if (isinstance(exp, float)
-                                and (math.isinf(exp)
-                                     or (exp != 0.0
-                                         and abs(exp) < smallest_normal(rty)))):
-                            if plain == "ldexp":
-                                notnormal += 1
-                                continue
-                            if not math.isinf(exp):
-                                denorm += 1
-                                continue
-                        n += 1
-                        total_cases += 1
-                        g = got[j][p]
-                        if is_exact:
-                            if isinstance(g, int) and isinstance(exp, int):
-                                same = g == exp
-                            else:
-                                same = same_float(g, exp, rty)
-                            if not same:
-                                # a disagreement goes into the set-aside only
-                                # if THIS case satisfies the condition; see
-                                # FMOD_ASIDE
-                                if plain == "fmod" and fmod_aside(args, c, rty):
-                                    aside.append((args, c, g, exp))
-                                else:
-                                    bad.append((args, c, g, exp))
+                jobs.append((d, name, argtys, retty, batch, sign, rcomps))
+        for rcomps, batch, got, err in fold_jobs(jobs):
+            if bad is None:
+                continue
+            if got is None:
+                refused += 1
+                print("REFUSED %-34s %s" % (name, err))
+                bad = None
+                continue
+            for j, args in enumerate(batch):
+                try:
+                    expv = reference(family, plain, name, args, argtys, retty,
+                                     True if sign is None else sign)
+                except Undecided as why:
+                    per = declined.setdefault(str(why), {})
+                    per[name] = per.get(name, 0) + 1
+                    continue
+                except (ValueError, OverflowError, ZeroDivisionError) as why:
+                    # A case the reference has no answer for -- out of the
+                    # destination's range, outside a domain -- and NOT a
+                    # case that passed. It used to be a bare `continue`,
+                    # which is the same quiet subtraction from the total
+                    # that this file has been bitten by three times: a
+                    # declaration can lose most of its cases this way and
+                    # still read "agrees on every case".
+                    per = noanswer.setdefault(str(why) or type(why).__name__, {})
+                    per[name] = per.get(name, 0) + 1
+                    continue
+                for p, c in enumerate(rcomps):
+                    exp = expv[c]
+                    # Apple compiles with air.compile.denorms_disable, so a
+                    # denormal result is allowed to be flushed to zero and
+                    # this check has nothing to say about it. ldexp is the
+                    # only operation here that reaches one from normal inputs.
+                    #
+                    # ldexp also loses an overflow. NIR's constant expression
+                    # for it is
+                    #
+                    #     dst = ldexpf(src0, src1);
+                    #     /* flush denormals to zero. */
+                    #     if (!isnormal(dst)) dst = copysignf(0.0f, src0);
+                    #
+                    # and !isnormal is true of an infinity as well as of a
+                    # denormal, so ldexp(0.5, 32767) folds to 0 where Metal,
+                    # OpenCL and C all say +inf. The comment names denormals;
+                    # the condition catches more than it means to. That is
+                    # Mesa's to fix and not this frontend's to work around, so
+                    # those cases are left out here and written down in
+                    # docs/air.md instead.
+                    if (isinstance(exp, float)
+                            and (math.isinf(exp)
+                                 or (exp != 0.0
+                                     and abs(exp) < smallest_normal(rty)))):
+                        if plain == "ldexp":
+                            notnormal += 1
+                            continue
+                        if not math.isinf(exp):
+                            denorm += 1
+                            continue
+                    n += 1
+                    total_cases += 1
+                    g = got[j][p]
+                    if is_exact:
+                        if isinstance(g, int) and isinstance(exp, int):
+                            same = g == exp
                         else:
-                            u = ulps(g, exp)
-                            if u > worst:
-                                worst, worst_case = u, (args, c, g, exp)
+                            same = same_float(g, exp, rty)
+                        if not same:
+                            # a disagreement goes into the set-aside only
+                            # if THIS case satisfies the condition; see
+                            # FMOD_ASIDE
+                            if plain == "fmod" and fmod_aside(args, c, rty):
+                                aside.append((args, c, g, exp))
+                            else:
+                                bad.append((args, c, g, exp))
+                    else:
+                        u = ulps(g, exp)
+                        if u > worst:
+                            worst, worst_case = u, (args, c, g, exp)
         if bad is None:
             continue
         # A DECLARATION NOBODY COMPARED A CASE OF IS NOT A DECLARATION THAT

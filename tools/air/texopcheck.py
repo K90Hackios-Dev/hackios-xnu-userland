@@ -442,8 +442,9 @@ def cases(decls):
     #
     # These belong with the rest rather than in a list of things with no case:
     # they are generated, they are correct as far as this can tell, and
-    # softpipe sets them aside for the one reason it sets aside every 16-bit
-    # operation. On ir3 they are a real question.
+    # softpipe cannot answer them because TGSI's registers are 32 bits wide.
+    # They run on llvmpipe where the build has one; where it does not they are
+    # set aside. On ir3 they are a real question.
     for name in sorted(have):
         m = re.match(r"^air\.(read|sample)_texture_(2d|3d)\.v4f16$", name)
         if not m:
@@ -491,14 +492,18 @@ def collect_declarations():
     return sorted(out)
 
 
-def run(d, i, source):
+def run(d, i, source, driver=None):
     ll, bc = os.path.join(d, "t%03d.ll" % i), os.path.join(d, "t%03d.bc" % i)
     with open(ll, "w") as f:
         f.write(source)
     q = subprocess.run(["llvm-as", "-o", bc, ll], capture_output=True)
     if q.returncode:
         return None, "llvm-as: " + q.stderr.decode().strip().splitlines()[0]
-    q = subprocess.run([AIR_RUN, bc], capture_output=True)
+    env = None
+    if driver:
+        env = dict(os.environ)
+        env["GALLIUM_DRIVER"] = driver
+    q = subprocess.run([AIR_RUN, bc], capture_output=True, env=env)
     out = q.stdout.decode() + q.stderr.decode()
     i = out.find("came back as")
     if i < 0:
@@ -536,20 +541,24 @@ def main(argv):
     os.makedirs(d, exist_ok=True)
     exact = other = refused = 0
     narrow = set()
+    narrow_llvmpipe = 0
     for i, (label, source, want, unordered) in enumerate(todo):
-        got, err = run(d, i, source)
+        is_narrow = re.search(r"v4i16|v4f16", label)
+        got, err = run(d, i, source, "llvmpipe" if is_narrow else None)
         if got is None:
             # TGSI's registers are 32-bit, so softpipe cannot carry a 16-bit
-            # texture result: nir_to_tgsi asserts. That is softpipe's limit and
-            # not the frontend's, and it is the same one intrincheck.py sets
-            # aside for the narrow arithmetic. ir3 has real 16-bit registers,
-            # so these are a question for the phone.
-            if "nir_to_tgsi" in err and re.search(r"v4i16|v4f16", label):
+            # texture result. That is softpipe's limit and not the frontend's;
+            # llvmpipe compiles NIR directly and answers these cases. Where the
+            # build has no llvmpipe they are set aside, and ir3's real 16-bit
+            # registers remain a question for the phone.
+            if is_narrow and err == "air_run: no gallium screen":
                 narrow.add(label.split(" ")[0])
                 continue
             print("refused %-44s %s" % (label, err[:80]))
             refused += 1
             continue
+        if is_narrow:
+            narrow_llvmpipe += 1
         g4 = sorted(got[:4]) if unordered else got[:4]
         w4 = sorted(float(w) for w in want) if unordered else [float(w) for w in want]
         if w4 == g4:
@@ -568,10 +577,14 @@ def main(argv):
           "%d did not, %d refused" % (len(todo) - sum(1 for l, _, _, _ in todo
                                           if l.split(" ")[0] in narrow),
                           exact, other, refused))
+    if narrow_llvmpipe:
+        print("texopcheck: %d 16-bit cases ran on llvmpipe, because softpipe's TGSI"
+              % narrow_llvmpipe)
+        print("texopcheck: registers are 32-bit")
     if narrow:
-        print("texopcheck: %d declarations left out: a 16-bit result, and TGSI's registers"
+        print("texopcheck: %d declarations left out: a 16-bit result, no llvmpipe,"
               % len(narrow))
-        print("texopcheck: are 32-bit, so softpipe asserts rather than answering wrongly")
+        print("texopcheck: and TGSI's registers are 32-bit")
     print("texopcheck: the coordinates differ between calls, so a lowering that ignored")
     print("texopcheck: them and always fetched (1,1) would fail here and not in texcheck.sh")
     print("texopcheck: a gather is compared as a multiset: it came back in GL's order,")

@@ -179,25 +179,16 @@ def cases():
                 sret("float, float, float, [8 x i8]", BRANCHED), "agree"))
     out.append(("struct return with a vector member",
                 sret("float, float, float, <2 x float>, [8 x i8]", STRAIGHT), "agree"))
-    out.append(("a phi of the struct (must be refused)",
-                sret("float, float, float, [8 x i8]", STRUCT_PHI),
-                # The phi is what cannot be translated, and that is where it is
-                # now refused: a struct is a tree of values here and never a NIR
-                # value, so no register carries one across an edge. It used to
-                # get a register of zero bits and fail further down at "a
-                # returned struct that was never built" -- true of the module,
-                # and not what is wrong with it.
-                "refuse:a phi of a struct, which NIR has no register for"))
+    out.append(("a phi of the struct, one register per member",
+                sret("float, float, float, [8 x i8]", STRUCT_PHI), "agree"))
 
     # the chosen pointer, each side taken once
     out.append(("pointer chosen at run time, constant side", psel(0), "agree"))
     out.append(("pointer chosen at run time, buffer side", psel(1), "agree"))
 
-    # Storing a pointer to memory is the other half of the same problem and has
-    # no form here: a pointer is a resolution, not bytes. Refused by name so the
-    # wall has a reason rather than a symptom.
-    out.append(("a pointer stored into memory (must be refused)",
-                PSTORE, "refuse:a store of a pointer into memory"))
+    # A pointer stored in a local at a constant offset is kept in the
+    # frontend's pointer-slot table, and a load of the same place answers it.
+    out.append(("a pointer stored into a local", PSTORE, "agree"))
 
     # i32 -> <2 x half>, which 2 927 of Resident Evil 4's 7 879 modules do
     # (tools/air/typecensus.py), with the two halves chosen so that the
@@ -804,8 +795,16 @@ def main():
     if args.check:
         return check(args.check[0], args.check[1])
 
-    if not os.path.exists(os.path.join(
-            ROOT, "build/mesa-host/build/src/compiler/air/air2nir")):
+    air2nir = os.environ.get("AIR2NIR")
+    if not air2nir:
+        for candidate in (
+                os.path.join(ROOT, "build/mesa-host/build/src/compiler/air/air2nir"),
+                os.path.join(ROOT, "build/mesa-host-replay/air2nir")):
+            if os.path.exists(candidate):
+                air2nir = candidate
+                os.environ["AIR2NIR"] = candidate
+                break
+    if not air2nir or not os.path.exists(air2nir):
         print("loweringcheck: run tools/air/mk-host.sh first", file=sys.stderr)
         return 2
 

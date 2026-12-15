@@ -375,7 +375,7 @@ compute_compile_variable_cso(struct rwa_compute *compute, const struct rwa_yuv_k
       ralloc_free(cs);
       return NULL;
    }
-   finalize_for_gallium(cs, device->screen);
+   finalize_for_gallium(cs, device->screen, device->software);
 
    void *cso = device->pipe->create_compute_state(device->pipe,
       &(struct pipe_compute_state){
@@ -517,7 +517,7 @@ compute_state_for_ib(struct rwa_compute *compute, const unsigned block[3],
       ralloc_free(cs);
       return NULL;
    }
-   finalize_for_gallium(cs, device->screen);
+   finalize_for_gallium(cs, device->screen, device->software);
 
    void *cso = device->pipe->create_compute_state(device->pipe,
       &(struct pipe_compute_state){

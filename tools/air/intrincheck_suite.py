@@ -46,6 +46,9 @@ if [ -z "$AIR_RUN" ]; then
 	fi
 fi
 echo "runner: $AIR_RUN"
+if [ -n "$AIR_RUN_SCREEN" ]; then
+	echo "air_run: suite runner on $AIR_RUN_SCREEN"
+fi
 for bc in "$D"/*.bc; do
 	id=${bc##*/}
 	id=${id%.bc}
@@ -168,7 +171,7 @@ def emit_suite(arith, outdir, want, verbose, few=False, cases=0):
     return 0
 
 
-NARROW = {"i1", "i8", "i16", "f16", "half"}
+NARROW = {"i1", "i8", "i16", "f16", "half", "bf16", "bfloat"}
 
 
 def is_narrow(name, retty):
@@ -178,7 +181,8 @@ def is_narrow(name, retty):
     the result's: air.convert.f.v2f32.s.v2i16 returns floats and takes i16.
     """
     for part in name.split(".") + [parse_type(retty)[0]]:
-        if re.sub(r"^v\d+", "", part) in NARROW:
+        base = re.sub(r"^v\d+", "", part)
+        if base in NARROW or base.startswith("f8"):
             return True
     return False
 
@@ -631,6 +635,9 @@ def check_log(outdir, logpath, verbose):
               "compiles with air.compile.denorms_disable" % denorm)
     print("intrincheck: %d cases in all, as RUN on %s and not as folded"
           % (total, screen or "an unnamed screen"))
-    return 1 if (bad or allaside or missing or short) else 0
+    if not total:
+        print("intrincheck: no case was compared at all, so this run decided nothing",
+              file=sys.stderr)
+    return 1 if (bad or allaside or missing or short or not total) else 0
 
 

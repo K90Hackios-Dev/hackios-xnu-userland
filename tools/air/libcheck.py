@@ -28,7 +28,10 @@ they are not worth the same thing:
                   by a Gallium driver. Not independent of the frontend -- a
                   mistranslation is on both sides -- but it does catch the
                   backend and the hardware disagreeing with the folder, which
-                  is how the ir3 u32-to-f32 rounding bug was found.
+                  is how the ir3 u32-to-f32 rounding bug was found. A function
+                  that calls an approximate air.* operation has no bit-exact
+                  reference, so a difference there is reported as licensed
+                  rather than failed.
 
 Both sides read argument i from byte 16*i, so neither comparison can catch a
 slot layout that is wrong in the same way twice. What they do catch is the two
@@ -378,7 +381,7 @@ def main(argv):
         ok, why = llvm_agrees(r["path"], r["module"])
         (def_ok if ok else def_bad if ok is False else def_other).append((r, why))
 
-    run_ok, run_bad, no_fold, no_run, nan_rows = [], [], [], [], []
+    run_ok, run_bad, run_licensed, no_fold, no_run, nan_rows = [], [], [], [], [], []
     for r in wrapped:
         theirs, why2 = ran(r["path"], r["module"])
         if theirs is None:
@@ -393,8 +396,17 @@ def main(argv):
             continue
         if any(is_nan(w) for w in ours):
             nan_rows.append(r)
-        (run_ok if same(ours, theirs) else run_bad).append(
-            (r, "folded %s, ran %s" % (ours, theirs)))
+        note = "folded %s, ran %s" % (ours, theirs)
+        if same(ours, theirs):
+            run_ok.append((r, note))
+        elif families(r) & APPROX:
+            # An approximate operation has no bit-exact reference, so a
+            # difference between the folder and a rasterizer is licensed here
+            # exactly as it is in a device log. Anything without an approximate
+            # operation remains a hard failure.
+            run_licensed.append((r, note))
+        else:
+            run_bad.append((r, note))
 
     print("libcheck: %d library functions in %d librar%s"
           % (len(rows), len(libs), "y" if len(libs) == 1 else "ies"))
@@ -420,8 +432,9 @@ def main(argv):
     print("  %3d  DIFFER from LLVM with those definitions" % len(def_bad))
     print("  %3d  could not be compared that way" % len(def_other))
     print("  %3d  of the %d dispatched on softpipe and read their result back"
-          % (len(run_ok) + len(run_bad) + len(no_fold), len(wrapped)))
+          % (len(run_ok) + len(run_bad) + len(run_licensed) + len(no_fold), len(wrapped)))
     print("  %3d  of those match our own folding of the same shader" % len(run_ok))
+    print("  %3d  differ, calling an approximate air.* (licensed)" % len(run_licensed))
     print("  %3d  run but DIFFER from our own folding" % len(run_bad))
     print("  %3d  ran, but our folding did not reduce to a constant, so there was "
           "nothing to compare" % len(no_fold))
@@ -433,7 +446,7 @@ def main(argv):
     if want_list:
         for r in refused:
             print("        refused  %-44s %s" % (r["module"], r.get("error", "")[:80]))
-        for r, why in llvm_bad + def_bad + run_bad + llvm_other + def_other + no_run + no_fold:
+        for r, why in llvm_bad + def_bad + run_bad + run_licensed + llvm_other + def_other + no_run + no_fold:
             print("        %-44s %s" % (r["module"], why))
 
     # the rows have to account for every module before the numbers are read
@@ -441,9 +454,10 @@ def main(argv):
         print("libcheck: the rows add to %d and there are %d functions"
               % (len(wrapped) + len(refused), len(rows)), file=sys.stderr)
         return 1
-    if len(run_ok) + len(run_bad) + len(no_fold) + len(no_run) != len(wrapped):
+    if len(run_ok) + len(run_bad) + len(run_licensed) + len(no_fold) + len(no_run) != len(wrapped):
         print("libcheck: the run rows add to %d and %d were wrapped"
-              % (len(run_ok) + len(run_bad) + len(no_fold) + len(no_run), len(wrapped)),
+              % (len(run_ok) + len(run_bad) + len(run_licensed) + len(no_fold) + len(no_run),
+                 len(wrapped)),
               file=sys.stderr)
         return 1
     if len(plain) + len(exact) + len(approx) + len(nobody) != len(wrapped):
