@@ -313,6 +313,38 @@ rwa_compute_imageblock_data_size(struct rwa_compute *compute)
    return compute ? compute->info.imageblock_data_size : 0;
 }
 
+int
+rwa_function_get_reflection(const void *bitcode, size_t size, const char *name,
+                            struct rwa_function_reflection **out,
+                            char *why, size_t why_size)
+{
+   if (out)
+      *out = NULL;
+   if (!out) {
+      say(why, why_size, "function reflection requires an output pointer");
+      return -1;
+   }
+   void *ctx = ralloc_context(NULL);
+   const char *error = NULL;
+   struct rwa_function_reflection *reflection =
+      ctx ? air_function_reflect(ctx, bitcode, size, name, &error) : NULL;
+   if (!reflection) {
+      say(why, why_size, "%s", error ? error : "out of memory");
+      ralloc_free(ctx);
+      return -1;
+   }
+   *out = reflection;
+   return 0;
+}
+
+void
+rwa_function_reflection_destroy(struct rwa_function_reflection *reflection)
+{
+   /* everything was allocated under the context made for it above */
+   if (reflection)
+      ralloc_free(ralloc_parent(reflection));
+}
+
 /* Unbound before it is deleted, always. A Gallium context keeps a pointer to the state
  * bound in it, and softpipe asserts that the one being deleted is not that pointer
  * (sp_state_shader.c, softpipe_delete_compute_state) -- rightly, since the alternative

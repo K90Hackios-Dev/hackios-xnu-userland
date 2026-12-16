@@ -8,6 +8,7 @@
 files_libair = files(
   'air_bitcode.c',
   'air_bitcode.h',
+  'air_function_reflection.c',
   'air_layout.c',
   'air_metallib.c',
   'air_module.c',

@@ -25,4 +25,12 @@ air_module_reflect(void *mem_ctx, const void *bitcode, size_t size,
 struct rwa_compute_reflection *
 air_reflection_clone(void *mem_ctx, const struct rwa_compute_reflection *src);
 
+/* air_function_reflection.c: the arguments and return type of the air.visible
+ * function NAME, from its air.stitching_info. Everything returned is allocated
+ * under mem_ctx; on failure *error says why, also under mem_ctx.
+ */
+struct rwa_function_reflection *
+air_function_reflect(void *mem_ctx, const void *bitcode, size_t size,
+                     const char *name, const char **error);
+
 #endif
