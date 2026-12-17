@@ -21,9 +21,19 @@ OSStatus VTRegisterVideoEncoderWithInfo(CMVideoCodecType, CFDictionaryRef,
     OSStatus (*)(CMVideoCodecType, CFAllocatorRef, CFTypeRef *));
 extern const CFStringRef kVTVideoEncoder_EncoderNameKey, kVTVideoEncoder_Rating;
 extern const CFStringRef kVTVideoEncoder_IsHardwareAccelerated, kVTVideoEncoder_AllowSandboxedEncode;
+extern const CFStringRef kVTVideoEncoderInfo_SupportedProfileArray;
 }
 
 namespace {
+
+#ifdef ANNIBALE_OPENH264
+#define ANNIBALE_AVC_PROFILE_LEVEL kVTProfileLevel_H264_Baseline_AutoLevel
+#define ANNIBALE_AVC_PROFILE_IDC 66
+#else
+#define ANNIBALE_AVC_PROFILE_LEVEL kVTProfileLevel_H264_High_AutoLevel
+#define ANNIBALE_AVC_PROFILE_IDC 100
+#endif
+
 struct Encoder {
     void *session;
 #ifdef ANNIBALE_OPENH264
@@ -289,11 +299,15 @@ OSStatus supported(CFTypeRef, CFDictionaryRef *out)
         (id)kVTPropertyReadWriteStatusKey:(id)kVTPropertyReadWriteStatus_ReadWrite};
     NSDictionary *acceleration = @{(id)kVTPropertyTypeKey:(id)kVTPropertyType_Boolean,
         (id)kVTPropertyReadWriteStatusKey:(id)kVTPropertyReadWriteStatus_ReadOnly};
+    NSDictionary *profile = @{(id)kVTPropertyTypeKey:(id)kVTPropertyType_Enumeration,
+        (id)kVTPropertyReadWriteStatusKey:(id)kVTPropertyReadWriteStatus_ReadWrite,
+        (id)kVTPropertySupportedValueListKey:@[(id)ANNIBALE_AVC_PROFILE_LEVEL]};
     *out = (CFDictionaryRef)[@{(id)kVTCompressionPropertyKey_AverageBitRate:number,
         (id)kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder:acceleration,
         (id)kVTCompressionPropertyKey_ExpectedFrameRate:number,
         (id)kVTCompressionPropertyKey_AllowFrameReordering:boolean,
-        (id)kVTCompressionPropertyKey_MaxKeyFrameInterval:number} copy];
+        (id)kVTCompressionPropertyKey_MaxKeyFrameInterval:number,
+        (id)kVTCompressionPropertyKey_ProfileLevel:profile} copy];
     return noErr;
 }
 
@@ -309,6 +323,7 @@ OSStatus get(CFTypeRef object, CFStringRef key, CFAllocatorRef, CFTypeRef *out)
     else if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) *out = CFRetain(@(e->bitrate));
     else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) *out = CFRetain(@(e->fps));
     else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) *out = CFRetain(@(e->interval));
+    else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) *out = CFRetain(ANNIBALE_AVC_PROFILE_LEVEL);
     else return kVTPropertyNotSupportedErr;
     return noErr;
 }
@@ -318,6 +333,8 @@ OSStatus set(CFTypeRef object, CFStringRef key, CFTypeRef value)
     Encoder *e = storage(object);
     if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering))
         return value == kCFBooleanFalse ? noErr : kVTPropertyNotSupportedErr;
+    if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel))
+        return value && CFEqual(value, ANNIBALE_AVC_PROFILE_LEVEL) ? noErr : kVTParameterErr;
     if (!value || CFGetTypeID(value) != CFNumberGetTypeID()) return kVTPropertyNotSupportedErr;
     int n = [(NSNumber *)value intValue];
     if (n <= 0) return kVTParameterErr;
@@ -388,11 +405,13 @@ extern "C" OSStatus annibale_register_avc(bool mirroring)
 #ifdef ANNIBALE_OPENH264
         NSDictionary *info = @{@"CMClassImplementationID":@"org.hackios.avc.openh264",
             (id)kVTVideoEncoder_EncoderNameKey:@"OpenH264", (id)kVTVideoEncoder_Rating:@90,
-            (id)kVTVideoEncoder_IsHardwareAccelerated:@NO, (id)kVTVideoEncoder_AllowSandboxedEncode:@YES};
+            (id)kVTVideoEncoder_IsHardwareAccelerated:@NO, (id)kVTVideoEncoder_AllowSandboxedEncode:@YES,
+            (id)kVTVideoEncoderInfo_SupportedProfileArray:@[@(ANNIBALE_AVC_PROFILE_IDC)]};
 #else
         NSDictionary *info = @{@"CMClassImplementationID":@"org.hackios.avc.iris",
             (id)kVTVideoEncoder_EncoderNameKey:@"Qualcomm Iris AVC", (id)kVTVideoEncoder_Rating:@90,
-            (id)kVTVideoEncoder_IsHardwareAccelerated:@YES, (id)kVTVideoEncoder_AllowSandboxedEncode:@YES};
+            (id)kVTVideoEncoder_IsHardwareAccelerated:@YES, (id)kVTVideoEncoder_AllowSandboxedEncode:@YES,
+            (id)kVTVideoEncoderInfo_SupportedProfileArray:@[@(ANNIBALE_AVC_PROFILE_IDC)]};
 #endif
         OSStatus status = VTRegisterVideoEncoderWithInfo(kCMVideoCodecType_H264, (CFDictionaryRef)info, create);
         if (!status && mirroring) {
