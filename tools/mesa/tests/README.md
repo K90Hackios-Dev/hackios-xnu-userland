@@ -47,3 +47,18 @@ PATH="$(brew --prefix bison)/bin:$PATH" CC=clang CXX=clang++ \
 后续真机 fsat 样本可用运行时整数输入产生 `uintBitsToFloat(bits ^ mask)`，覆盖 -0.5、0.5、1.5，预期输出分别为 0、0.5、1。目标使用浮点附件，防止 UNORM 写回的截断影响判断。相对常量样本需确认最终 ir3 含相对常量 MOV，并用不同数组元素及非零索引核对输出；普通 UBO 读取可能被编译成其他指令，无法覆盖本次 alias.rt 分支。
 
 补丁移植自上游 [8511f446](https://gitlab.freedesktop.org/mesa/mesa/-/commit/8511f446715cc79ccd72bbd1c26471135d774dea) 与 [5a9db0be](https://gitlab.freedesktop.org/mesa/mesa/-/commit/5a9db0be64e090164930593c6cd13d08ad45123f)。`is_sat_compatible()` 移到两个浮点类别判断函数之后，满足 26.2.5 的声明顺序；条件与上游修复保持一致。
+
+## 4. ir3 `uclz` 回归
+
+`test-ir3-uclz.py` 使用同一份 Mesa 26.2.5 发布包单独构建 `ir3-uclz.c`。脚本先运行未补丁版本，要求复现 `Unhandled ALU op: uclz` 中止；再应用 `0037-ir3-uclz.patch`，分别编译 varying 输入和 uniform 输入的两份最小片段着色器。修复版必须编译成功、完成 A830 ISA 汇编，并在 ir3 中保留 `CLZ_B`、`SEL_B32` 和立即数 32 的零输入处理。
+
+运行方式与第 1 节相同，只替换脚本和工作目录：
+
+```sh
+PATH="$(brew --prefix bison)/bin:$PATH" CC=clang CXX=clang++ \
+  out/ir3-test-venv/bin/python tools/mesa/tests/test-ir3-uclz.py \
+  --archive ../hackios-xnu-kernel/xnu-deps/build/mesa/mesa-26.2.5.tar.xz \
+  --work-dir out/ir3-uclz --jobs 4
+```
+
+该测试不访问 GPU。它验证编译不再中止以及指令选择形状；`CLZ_B` 对输入 0 的硬件结果仍需真机数值探针复核。
