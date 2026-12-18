@@ -536,6 +536,8 @@ rwa_device_close(struct rwa_device *device)
    rwa_vertex_cso_cache_destroy(device);
    if (device->default_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
+   for (unsigned i = 0; i < ARRAY_SIZE(device->null_textures); i++)
+      rwa_texture_destroy(device->null_textures[i]);
    pipe_resource_reference(&device->null_ssbo, NULL);
    pipe_resource_reference(&device->null_ubo, NULL);
    pipe_resource_reference(&device->quad_vbuf, NULL);
@@ -826,6 +828,7 @@ rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_
 #include "air_metal_nircache.inc"
 #include "air_metal_compute.inc"
 
+#include "air_metal_texture_shape.inc"
 #include "air_metal_bind.inc"
 #include "air_metal_dispatch.inc"
 #include "air_metal_reflect_vertex.inc"

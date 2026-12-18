@@ -50,6 +50,9 @@ struct rwa_device {
     */
    void *default_sampler;
    struct pipe_resource *null_ssbo, *null_ubo, *quad_vbuf;
+   /* One zero-filled texture per MTLTextureType number, made when a type-mismatched
+    * sampled binding first needs one (air_metal_bind.inc). */
+   struct rwa_texture *null_textures[10];
 
    /* Whether this is the rasterizer in plain C rather than the Adreno. Kept because one
     * refusal has to name it: a software screen HAS a resource_from_handle, and it is the
