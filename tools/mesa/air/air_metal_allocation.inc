@@ -457,21 +457,26 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
       write = false;
 
    /* A compressed texture is written by the processor or by a blit from a buffer and only
-    * sampled: freedreno has no image or render target binding for a block format. A PVRTC
-    * texture is RGBA8 here but keeps Metal's rule, since neither a shader nor a pass could
-    * write it as blocks. */
+    * sampled: freedreno has no image or render target binding for a block format, and Metal
+    * has none either -- a pipeline whose colour attachment is a compressed format fails its
+    * own validation on an Apple GPU ("MTLPixelFormatASTC_4x4_sRGB is not color renderable"),
+    * and MSL has no writable compressed texture. What Metal does NOT do is refuse the
+    * texture at creation: the usage matrix measured on an M5 (docs/analysis/
+    * 2026-12-18-rca-g46-genshin-residual-rendering.md) creates every compressed format with
+    * every usage, ShaderWrite and RenderTarget bits included, on the release driver and
+    * under the validation layer alike. Unity marks its ordinary sampled textures 0x15, so
+    * refusing the combination here cost Genshin most of its compressed images. The usage
+    * bits are therefore honoured the way Metal honours them: the texture is created, and
+    * the bindings it could never use are simply not asked for -- a pass that does attach it
+    * fails later, at the pipeline the way Metal's does. A PVRTC texture is RGBA8 here but
+    * keeps the same rule, since neither a shader nor a pass could write it as blocks. */
    bool compressed = util_format_is_compressed(fmt->pipe) || pvrtc;
-   if (compressed && (shape->usage & (RWA_USAGE_SHADER_WRITE | RWA_USAGE_RENDER_TARGET))) {
-      say(why, why_size, "a %s of %s with MTLTextureUsageShaderWrite or RenderTarget: a "
-                         "compressed format can only be sampled", type_name, fmt->name);
-      return NULL;
-   }
    if (compressed)
       write = false;
 
    unsigned bind = (read ? PIPE_BIND_SAMPLER_VIEW : 0) |
                    (write ? PIPE_BIND_SHADER_IMAGE : 0) |
-                   ((shape->usage & RWA_USAGE_RENDER_TARGET) || (!compressed && !shape->usage)
+                   (!compressed && ((shape->usage & RWA_USAGE_RENDER_TARGET) || !shape->usage)
                        ? (depth_stencil ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET)
                        : 0);
    if (!bind) {
@@ -507,6 +512,26 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
       bind |= PIPE_BIND_RENDER_TARGET;
    }
 
+   /* Metal creates a depth/stencil texture whatever its usage says (the same usage matrix:
+    * Stencil8 with 0x15 is a texture on an Apple GPU, on the release driver and under the
+    * validation layer alike). This GPU cannot always back the whole combination -- the
+    * Adreno does not sample a stencil aspect, so Stencil8 with usage 0x15, which asks for
+    * PIPE_BIND_SAMPLER_VIEW and PIPE_BIND_DEPTH_STENCIL together, came back refused as a
+    * whole texture and Genshin lost its stencil targets outright. The creation is therefore
+    * degraded rather than refused: the depth/stencil binding is the one the format exists
+    * for, the sampler binding is dropped, and a shader that does sample the texture is
+    * refused at the bind with its own sentence -- which is the use that cannot be honoured
+    * rather than every use. */
+   if (depth_stencil && (bind & PIPE_BIND_SAMPLER_VIEW) && (bind & PIPE_BIND_DEPTH_STENCIL) &&
+       !device->screen->is_format_supported(device->screen, fmt->pipe, target,
+                                            query_samples, query_samples, bind) &&
+       device->screen->is_format_supported(device->screen, fmt->pipe, target,
+                                           query_samples, query_samples,
+                                           bind & ~PIPE_BIND_SAMPLER_VIEW)) {
+      bind &= ~PIPE_BIND_SAMPLER_VIEW;
+      read = false;
+   }
+
    /* Asked before it is allocated, so that a format the driver does not do for this
     * binding is a sentence naming both rather than a NULL from resource_create naming
     * neither. WHICH sample counts exist is the back end's answer and not a list here:
@@ -516,6 +541,7 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
     * is (softpipe/sp_screen.c: "if (sample_count > 1) return false", and
     * caps->fake_sw_msaa, which asks the frontend to pretend with one sample).
     */
+
    if (!device->screen->is_format_supported(device->screen, fmt->pipe, target,
                                             query_samples, query_samples, bind)) {
       char ms[48] = "";

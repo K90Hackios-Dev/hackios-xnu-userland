@@ -194,10 +194,18 @@ copy_texture_box(struct rwa_texture *texture, unsigned level, unsigned slice,
                  char *why, size_t why_size)
 {
    const struct pipe_resource *res = texture->res;
-   if ((res->target != PIPE_TEXTURE_2D && res->target != PIPE_TEXTURE_2D_ARRAY) ||
-       res->nr_samples > 1 || format_is_depth_stencil(res->format) ||
-       util_format_is_compressed(res->format)) {
-      say(why, why_size, "texture copy supports single-sample 2D color textures without compression");
+   /* Compressed copies are Metal's own behavior, not an extension: the copy matrix measured
+    * on an M5 (docs/analysis/2026-12-18-rca-g46-genshin-residual-rendering.md) copies ASTC to
+    * the same ASTC format under the validation layer without a word. The region then has to
+    * fall on whole blocks -- a part of a block is not a copyable unit anywhere, and Metal's
+    * own validation says so. The copy below is in texels either way, which is the unit
+    * pipe_box takes and the unit the formats are measured in. A cube is layers here, the way
+    * the rest of this library counts it: six faces of array_size, and a slice is a face. */
+   bool compressed = util_format_is_compressed(res->format);
+   if ((res->target != PIPE_TEXTURE_2D && res->target != PIPE_TEXTURE_2D_ARRAY &&
+        res->target != PIPE_TEXTURE_CUBE && res->target != PIPE_TEXTURE_CUBE_ARRAY) ||
+       res->nr_samples > 1 || format_is_depth_stencil(res->format)) {
+      say(why, why_size, "texture copy supports single-sample 2D and cube color textures");
       return false;
    }
    if (!origin || !size || level > res->last_level || slice >= texture->layers ||
@@ -212,6 +220,19 @@ copy_texture_box(struct rwa_texture *texture, unsigned level, unsigned slice,
        width > INT32_MAX || height > INT32_MAX || abs_slice > INT32_MAX) {
       say(why, why_size, "texture copy region is out of bounds");
       return false;
+   }
+   if (compressed) {
+      unsigned bw = util_format_get_blockwidth(res->format);
+      unsigned bh = util_format_get_blockheight(res->format);
+      bool aligned = origin[0] % bw == 0 && origin[1] % bh == 0 &&
+                     (size[0] % bw == 0 || origin[0] + size[0] == width) &&
+                     (size[1] % bh == 0 || origin[1] + size[1] == height);
+      if (!aligned) {
+         say(why, why_size, "a copy of %ux%u texels at (%u, %u) of a %ux%u level of %s: copies "
+                            "of a compressed format fall on whole %ux%u blocks",
+             size[0], size[1], origin[0], origin[1], width, height, texture->format_name, bw, bh);
+         return false;
+      }
    }
    /* A PVRTC texture holds the RGBA8 its blocks decoded to (air_metal_pvrtc.inc), and a whole
     * level copied as texels is the same image the blocks would make. A part is not: its edge
@@ -248,7 +269,11 @@ do_texture_copy(struct rwa_texture *src, unsigned src_level, unsigned src_slice,
        !texture_require_backing(dst, "texture copy destination", why, why_size))
       return -1;
    if (src->res->format != dst->res->format || src->shape.pixel_format != dst->shape.pixel_format) {
-      say(why, why_size, "texture copy requires identical pixel formats");
+      say(why, why_size, "texture copy requires identical pixel formats: the source is %s "
+                         "(Metal %u, resource format %d) at level %u slice %u and the "
+                         "destination is %s (Metal %u, resource format %d) at level %u slice %u",
+          src->format_name, src->shape.pixel_format, (int)src->res->format, src_level, src_slice,
+          dst->format_name, dst->shape.pixel_format, (int)dst->res->format, dst_level, dst_slice);
       return -1;
    }
    struct pipe_box from, to;
