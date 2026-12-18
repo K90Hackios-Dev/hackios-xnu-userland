@@ -688,8 +688,8 @@ static int buffer_offset_ok(const struct rwa_device *d, const struct air_resourc
    (void)d; (void)r; (void)b; (void)o; (void)n; (void)what; (void)w; (void)ws; return 0;
 }
 static bool texture_fits(const struct rwa_texture *t, const struct rwa_slot *s,
-                         const char *n, unsigned i, char *w, size_t ws) {
-   (void)t; (void)s; (void)n; (void)i; (void)w; (void)ws; return true;
+                         const char *n, unsigned i, bool stored, char *w, size_t ws) {
+   (void)t; (void)s; (void)n; (void)i; (void)stored; (void)w; (void)ws; return true;
 }
 
 __CHECK_BINDINGS__

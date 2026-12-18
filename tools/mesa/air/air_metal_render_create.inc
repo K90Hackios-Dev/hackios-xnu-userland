@@ -229,11 +229,12 @@ static_assert(sizeof(struct rwa_render_info) == 116 &&
                  offsetof(struct rwa_render_info, blend_enabled_mask) == 108,
               "struct rwa_render_info is not the shape annibalemetal.m asserts, and this "
               "one the LIBRARY writes into: a driver with a shorter one is overrun");
-static_assert(sizeof(struct rwa_draw) == 344 &&
+static_assert(sizeof(struct rwa_draw) == 352 &&
                  offsetof(struct rwa_draw, resolve_yinvert_mask) == 324 &&
                  offsetof(struct rwa_draw, pass_opengl_mode_enabled) == 328 &&
                  offsetof(struct rwa_draw, point_coord_yflip_enabled) == 332 &&
-                 offsetof(struct rwa_draw, alpha_test_reference) == 336,
+                 offsetof(struct rwa_draw, alpha_test_reference) == 336 &&
+                 offsetof(struct rwa_draw, stencil) == 344,
               "struct rwa_draw is not the shape annibalemetal.m asserts: pass state was "
               "inserted in the middle, or only one of the two copies was rebuilt");
 
@@ -273,6 +274,110 @@ _Static_assert(sizeof(struct rwa_stitch_node) == sizeof(struct air_stitch_node) 
               offsetof(struct rwa_linked_function, output) ==
                  offsetof(struct air_linked_function, output),
               "rwa_linked_function and air_linked_function differ");
+
+/* The pipeline-time varying link of docs/air.md 7.5. Metal links an interpolated input
+ * to the output of the stage before it by the NAME inside its user(...) semantic, and
+ * the two stages arrive here numbered independently in declaration order, so input
+ * number k reads output number k -- off by one wherever the fragment's set is not a
+ * prefix of the vertex's, and meaningless where the orders simply differ. ir3's own
+ * link matches fragment inputs to vertex outputs by equal slot (ir3_link_shaders), so
+ * the agreement is made here, where both sides' name tables are visible: every fragment
+ * input takes the slot of the same-named vertex output, and an input no output produces
+ * takes a slot nothing else uses, since a shared slot would hand it another varying's
+ * value where Metal says the read is undefined.
+ *
+ * The fragment nir this rewrites is private to the pipeline -- a cache hit deserializes
+ * a new copy -- and the rewrite runs before prepare_stage_nir clones it and
+ * nir_lower_io bakes the locations into intrinsics, so the cache stores the canonical
+ * translation and every pipeline links its own way.
+ */
+static void
+link_fragment_inputs_by_name(nir_shader *fs, struct air_shader_info *finfo,
+                             const struct air_shader_info *vinfo)
+{
+   if (!fs || !finfo || !vinfo || !finfo->num_varyings || !vinfo->num_varyings)
+      return;
+
+   /* final[k] is the slot offset from VARYING_SLOT_VAR0 that the fragment input
+    * numbered k in the table moves to, or -1 for "kept". */
+   int final[32];
+   for (unsigned i = 0; i < ARRAY_SIZE(final); i++)
+      final[i] = -1;
+   uint32_t used = 0;
+
+   for (unsigned j = 0; j < finfo->num_varyings; j++) {
+      struct air_varying *fv = &finfo->varyings[j];
+      if (!fv->name || fv->slot < VARYING_SLOT_VAR0 || fv->slot >= VARYING_SLOT_VAR0 + 32)
+         continue;
+      unsigned vs_slot = 0;
+      bool found = false;
+      for (unsigned i = 0; i < vinfo->num_varyings; i++) {
+         const struct air_varying *vv = &vinfo->varyings[i];
+         if (!vv->name || vv->slot < VARYING_SLOT_VAR0 || vv->slot >= VARYING_SLOT_VAR0 + 32)
+            continue;
+         if (!strcmp(vv->name, fv->name)) {
+            vs_slot = vv->slot;
+            found = true;
+            break;
+         }
+      }
+      unsigned off = fv->slot - VARYING_SLOT_VAR0;
+      if (found) {
+         final[off] = vs_slot - VARYING_SLOT_VAR0;
+         used |= 1u << (vs_slot - VARYING_SLOT_VAR0);
+      }
+   }
+
+   /* Inputs no output produces: a free slot each, lowest first, so that none of them
+    * reads another varying's value. Past 32 there is none to give, and the input keeps
+    * a slot it may share -- it read undefined memory either way.
+    */
+   for (unsigned j = 0; j < finfo->num_varyings; j++) {
+      struct air_varying *fv = &finfo->varyings[j];
+      if (!fv->name || fv->slot < VARYING_SLOT_VAR0 || fv->slot >= VARYING_SLOT_VAR0 + 32)
+         continue;
+      unsigned off = fv->slot - VARYING_SLOT_VAR0;
+      if (final[off] >= 0)
+         continue;
+      for (unsigned k = 0; k < 32; k++) {
+         if (!(used & (1u << k))) {
+            final[off] = k;
+            used |= 1u << k;
+            break;
+         }
+      }
+   }
+
+   bool any = false;
+   for (unsigned j = 0; j < finfo->num_varyings; j++) {
+      struct air_varying *fv = &finfo->varyings[j];
+      if (!fv->name || fv->slot < VARYING_SLOT_VAR0 || fv->slot >= VARYING_SLOT_VAR0 + 32)
+         continue;
+      unsigned off = fv->slot - VARYING_SLOT_VAR0;
+      if (final[off] >= 0 && final[off] != (int)off) {
+         fv->slot = VARYING_SLOT_VAR0 + final[off];
+         any = true;
+      }
+   }
+   if (!any)
+      return;
+
+   nir_foreach_shader_in_variable(var, fs) {
+      if (var->data.location >= VARYING_SLOT_VAR0 && var->data.location < VARYING_SLOT_VAR0 + 32) {
+         unsigned off = var->data.location - VARYING_SLOT_VAR0;
+         if (final[off] >= 0)
+            var->data.location = VARYING_SLOT_VAR0 + final[off];
+      }
+   }
+   /* inputs_read carries the same locations for the passes that ask it instead of the
+    * variables; rebuild the varying bits from the variables as they now stand. */
+   for (unsigned k = 0; k < 32; k++)
+      fs->info.inputs_read &= ~BITFIELD64_BIT(VARYING_SLOT_VAR0 + k);
+   nir_foreach_shader_in_variable(var, fs) {
+      if (var->data.location < 64)
+         fs->info.inputs_read |= BITFIELD64_BIT(var->data.location);
+   }
+}
 
 static bool
 render_create_gallium_states(struct rwa_device *device, struct rwa_render *render,
@@ -438,21 +543,32 @@ rwa_render_create_linked(struct rwa_device *device,
     */
    unsigned samples = shape->sample_count ? shape->sample_count : 1;
    /*
-    * The depth/stencil attachment's format. Metal's pipeline descriptor has two
-    * properties and one texture behind them (air_metal.h), so the two have to name the
-    * same format: equal, or one of them zero. Two different formats is a request for a
-    * separate depth surface and stencil surface, which neither Metal's own render pass
-    * descriptor nor a Gallium framebuffer can hold, and honouring one of the two would
-    * silently drop the other.
+    * The depth/stencil attachments' formats. Metal's pipeline descriptor has two
+    * properties and they may name DIFFERENT formats: a pass whose depth attachment is a
+    * Depth32Float texture and whose stencil attachment is a Stencil8 one is ordinary
+    * Metal (the two descriptors hold one texture each, and nothing in MTL requires them
+    * to be the same one). Two different formats are accepted here and reconciled at the
+    * draw: this GPU keeps stencil nowhere but beside a depth channel, so the depth
+    * texture is the pass's one zsbuf -- its storage is the combined format for exactly
+    * this reason (texture_make) -- and the stencil aspect of the pass operates on that
+    * memory's stencil channel. What each format must be is checked below, aspect by
+    * aspect.
     */
    unsigned zs_format = shape->depth_format ? shape->depth_format : shape->stencil_format;
    if (shape->depth_format && shape->stencil_format &&
        shape->depth_format != shape->stencil_format) {
-      say(why, why_size, "a depth attachment of pixel format %u and a stencil attachment "
-                         "of %u: one texture carries both aspects, so this library renders "
-                         "into one attachment and cannot be given two",
-          shape->depth_format, shape->stencil_format);
-      return NULL;
+      const struct rwa_pixel_format *zfmt = pixel_format(shape->depth_format);
+      const struct rwa_pixel_format *sfmt = pixel_format(shape->stencil_format);
+      if (!zfmt || !format_has_depth(zfmt->pipe)) {
+         say(why, why_size, "the depth attachment: pixel format %u is not a depth format",
+             shape->depth_format);
+         return NULL;
+      }
+      if (!sfmt || !format_has_stencil(sfmt->pipe)) {
+         say(why, why_size, "the stencil attachment: pixel format %u is not a stencil "
+                            "format", shape->stencil_format);
+         return NULL;
+      }
    }
    if (zs_format) {
       const struct rwa_pixel_format *fmt = pixel_format(zs_format);
@@ -468,16 +584,14 @@ rwa_render_create_linked(struct rwa_device *device,
       }
       /* Which aspect the format actually has, against which the pipeline asked for.
        * Metal lets an application set stencilAttachmentPixelFormat to a depth-only
-       * format and get no stencil; here that is said rather than discovered at the
-       * draw, because a stencil test against a buffer with no stencil aspect passes
-       * every fragment and looks like a stencil test that works.
+       * format and get no stencil -- Unity's depth-only pipelines carry exactly that
+       * pair, stencilAttachmentPixelFormat = depthAttachmentPixelFormat, and the
+       * pipeline is created on Apple's validator because the stencil half of it is
+       * simply absent. That is accepted here and normalised to stencil format 0 where
+       * the shape is copied below: the test against a buffer with no stencil aspect
+       * would pass every fragment, which reads like a stencil test that works. The
+       * other direction has no such evidence and stays a refusal.
        */
-      if (shape->stencil_format && !format_has_stencil(fmt->pipe)) {
-         say(why, why_size, "%s as the stencil attachment: that format has a depth aspect "
-                            "and no stencil one, so there would be nothing to test",
-             fmt->name);
-         return NULL;
-      }
       if (shape->depth_format && !format_has_depth(fmt->pipe)) {
          say(why, why_size, "%s as the depth attachment: that format has a stencil aspect "
                             "and no depth one, so there would be nothing to test",
@@ -562,6 +676,13 @@ rwa_render_create_linked(struct rwa_device *device,
    render->device = device;
    render->mem_ctx = ralloc_context(NULL);
    render->shape = *shape;
+   /* The normalisation the validation above speaks of: a stencil attachment format
+    * with no stencil aspect is no stencil. */
+   if (render->shape.stencil_format) {
+      const struct rwa_pixel_format *sfmt = pixel_format(render->shape.stencil_format);
+      if (!sfmt || !format_has_stencil(sfmt->pipe))
+         render->shape.stencil_format = 0;
+   }
 
    struct rwa_render_info out = { 0 };
 
@@ -742,6 +863,7 @@ rwa_render_create_linked(struct rwa_device *device,
    if (!prepare_filter_offsets(render, fs, why, why_size))
       goto fail;
    render->fragment_nir = fs;
+   link_fragment_inputs_by_name(fs, &render->finfo, &render->vinfo);
    nir_shader *fs_prep = prepare_stage_nir(device, fs, &render->finfo, NULL, false, false, why, why_size);
    nir_shader *vs_prep = fs_prep && !render->vs_cso
       ? prepare_stage_nir(device, vs, &render->vinfo, NULL, false, false, why, why_size) : NULL;

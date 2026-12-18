@@ -770,6 +770,29 @@ struct rwa_draw {
 	unsigned pass_opengl_mode_enabled;
 	unsigned point_coord_yflip_enabled;
 	float alpha_test_reference;
+
+	/*
+	 * The stencil attachment when it is NOT the texture `depth` carries. Metal's pass
+	 * descriptor allows two different textures here -- a Depth32Float on the depth
+	 * attachment and a Stencil8 on the stencil attachment is an ordinary shape, and
+	 * Unity's main scene passes are built exactly so. NULL means what it always has:
+	 * the attachment in `depth` carries every aspect the pass tests.
+	 *
+	 * The GPU this renders on keeps stencil nowhere but beside a depth channel, so a
+	 * pass of two textures cannot map onto two hardware buffers: the depth texture is
+	 * the zsbuf (its own storage is the combined format -- see texture_make -- so the
+	 * depth aspect of the pass is honoured exactly), and the stencil aspects of the
+	 * pass -- the clear value, the reference, the test and the writes -- all operate
+	 * on the stencil channel of THAT SAME memory. What does not happen yet is the
+	 * aspect copy that would move stencil bytes between the two textures at the pass
+	 * boundaries: stencil written by an earlier stencil-only pass is not seen here,
+	 * and stencil written here is not seen by a later one. That is a deliberate
+	 * staging, not a reading of Metal: the copy needs a shader of its own (whole-texel
+	 * copies would carry the wrong aspect's bytes into the other), and which copies
+	 * are worth their cost is a question only the game's real load and store actions
+	 * answer. APPENDED, for the reason every field above is.
+	 */
+	struct rwa_texture *stencil;
 };
 
 int rwa_render_clear(struct rwa_device *, const struct rwa_draw *, char *, size_t);

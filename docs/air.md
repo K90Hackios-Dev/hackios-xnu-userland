@@ -1836,12 +1836,13 @@ itself was sound). That one run ruled out everything above it:
 - **the compare function itself** — `always` and `never` failed too.
 
 What was left is what the same log printed one line earlier: `1 texture bound: 4x4x1
-r32g32b32a32_float`, a colour texture under a Metal `depth2d<float>`. **A shadow lookup on a
-non-depth texture is undefined in GL and in Vulkan alike** and the texture unit does the comparison
-in its depth path, so the hardware was right and the harness was wrong. `air_run` binds a real
-depth texture now, and `texture_fits` in `air_metal.c` **refuses the colour case by name** rather
-than letting a shadow lookup answer with the texel — which is the exact shape of wrongness this
-port refuses on principle, and the hardware will not say no, so the library does.
+r32g32b32a32_float`, a colour texture under a Metal `depth2d<float>`. The harness still was not
+measuring compare functions, but the texel answer is no longer treated as invalid: the 2026-12-18
+native Metal probe bound `RGBA8Unorm` and `RGBA8Unorm_sRGB` colour textures under `depth2d<float>`,
+and every compare function and reference completed with the converted texel. Adreno's answer is the
+same in shape, so `texture_fits` in `air_metal.c` lets the binding through. `air_run` binds a real
+depth texture for the comparison matrix because that matrix is measuring the compare functions
+themselves.
 
 Two candidates remain if the next device run still fails, and the suite separates them without a
 line changing: **unnormalized coordinates** (every corpus word is `coord::pixel`, and Vulkan
@@ -2722,8 +2723,10 @@ an unhandled metadata key), so "features not yet handled" is a ranked list, not 
   (width, height, depth, array size, level count, sample count), and **depth comparison**
   (`sample_compare`, section 3.3). Refused with a named error, not guessed at:
   `gather_compare` — four comparisons in one instruction, attested by nothing measured here —
-  a comparison of a colour texture, a comparison through a sampler whose word says
-  `compare_func::none`, texture buffers, and a depth texture whose aspect selector is not 1.
+  a comparison intrinsic declared for a non-depth texture, a comparison through a sampler whose
+  word says `compare_func::none`, texture buffers, and a depth texture whose aspect selector is not 1.
+  A colour texture bound under a depth texture at runtime is separate: native Metal completes it and
+  returns the converted texel, so the binding is not refused.
 
   **And the four packed 16-bit colour formats, which are served now, in the mirror of the
   order this document first argued for.** The window server does not merely sample them: it

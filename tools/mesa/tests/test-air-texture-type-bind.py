@@ -168,8 +168,10 @@ def shape_block(text):
 def static_contracts(text, shape_text):
     fit = text.index("texture_fits(const struct rwa_texture *t")
     zero = text.index("if (match == RWA_TEXTURE_SHAPE_ZERO)\n      return true;", fit)
-    shadow = text.index("if (s->shadow && !format_is_depth_stencil", fit)
-    assert zero < shadow, "zero-texture bindings must bypass validation of the original texture"
+    element = text.index("enum pipe_format sampled", fit)
+    assert zero < element, "zero-texture bindings must bypass validation of the original texture"
+    assert "s->shadow && !format_is_depth_stencil" not in text, \
+        "colour textures under depth2d must follow the native texel result"
     assert "stored && match != RWA_TEXTURE_SHAPE_EXACT" in text, \
         "written textures must keep exact-type validation"
     assert "texture_shape_match(t, &slots[r->index]) == RWA_TEXTURE_SHAPE_ZERO" in text, \

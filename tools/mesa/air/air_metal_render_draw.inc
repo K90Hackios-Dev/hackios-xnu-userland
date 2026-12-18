@@ -165,10 +165,38 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    unsigned zs_format = render->shape.depth_format ? render->shape.depth_format
                                                    : render->shape.stencil_format;
-   if (!!draw->depth != !!zs_format) {
-      say(why, why_size, "%s and %s", draw->depth ? "the pass has a depth attachment"
-                                                  : "the pass has no depth attachment",
+   /* Metal allows the depth and stencil attachments of a pass to be two textures, and
+    * the pipeline's two formats then differ -- a Depth32Float beside a Stencil8. This
+    * GPU keeps stencil nowhere but beside a depth channel, so such a pass has its zsbuf
+    * chosen here rather than inherited: it is the DEPTH texture, whose storage carries
+    * the stencil channel for exactly this pass (texture_make). The stencil texture's
+    * own memory is not part of the pass at all yet -- the aspect copies that would
+    * carry its bytes in and out are rwa_draw.stencil's unfinished half -- and what the
+    * pass honours exactly is the depth aspect, the clear and the intra-pass stencil
+    * test against whatever this pass itself has written.
+    */
+   bool separate_zs = render->shape.depth_format && render->shape.stencil_format &&
+                      render->shape.depth_format != render->shape.stencil_format;
+   if (!!(draw->depth || draw->stencil) != !!zs_format) {
+      say(why, why_size, "%s and %s", (draw->depth || draw->stencil) ?
+             "the pass has a depth attachment" : "the pass has no depth attachment",
           zs_format ? "the pipeline was made with one" : "the pipeline was made without one");
+      return -1;
+   }
+   if (separate_zs) {
+      if (!draw->depth || !draw->stencil || draw->depth == draw->stencil) {
+         say(why, why_size, "the pipeline was made with a depth attachment of pixel format "
+                            "%u and a stencil attachment of %u, which are two textures of a "
+                            "pass, and this draw brings %s", render->shape.depth_format,
+             render->shape.stencil_format,
+             !draw->depth ? "no depth attachment" :
+             !draw->stencil ? "no stencil attachment" : "one texture for both");
+         return -1;
+      }
+   } else if (draw->stencil) {
+      say(why, why_size, "the pass carries a separate stencil attachment and the pipeline "
+                         "was made with depth format %u and stencil format %u",
+          render->shape.depth_format, render->shape.stencil_format);
       return -1;
    }
 
@@ -385,6 +413,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    if (draw->depth) {
       struct rwa_texture *t = draw->depth;
+      unsigned want_format = separate_zs ? render->shape.depth_format : zs_format;
       if (!attachment_shape_fits(t, samples, "the depth attachment", why, why_size))
          return -1;
       if (!format_is_depth_stencil(t->res->format)) {
@@ -392,9 +421,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
              t->format_name);
          return -1;
       }
-      if (t->shape.pixel_format != zs_format) {
+      if (t->shape.pixel_format != want_format) {
          say(why, why_size, "the depth attachment is pixel format %u and the pipeline's is "
-                            "%u", t->shape.pixel_format, zs_format);
+                            "%u", t->shape.pixel_format, want_format);
          return -1;
       }
       if (!(t->res->bind & PIPE_BIND_DEPTH_STENCIL)) {
@@ -408,6 +437,29 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       w = !have_size ? tw : MIN2(w, tw);   /* a depth-only pass: its size */
       h = !have_size ? th : MIN2(h, th);
       have_size = true;
+   }
+   if (draw->stencil) {
+      /* The separate stencil attachment. Its memory takes no part in the pass yet --
+       * the zsbuf is the depth texture, whose own stencil channel is what the test
+       * reads -- so what is checked here is that the attachment is one the pass could
+       * honour if the aspect copies existed: the shape, the format the pipeline names,
+       * and a size no smaller than the draw's, since a stencil test windowed outside
+       * its texture would be reading nothing.
+       */
+      struct rwa_texture *t = draw->stencil;
+      if (!attachment_shape_fits(t, samples, "the stencil attachment", why, why_size))
+         return -1;
+      if (t->shape.pixel_format != render->shape.stencil_format) {
+         say(why, why_size, "the stencil attachment is pixel format %u and the pipeline's "
+                            "is %u", t->shape.pixel_format, render->shape.stencil_format);
+         return -1;
+      }
+      if (!(t->res->bind & PIPE_BIND_DEPTH_STENCIL)) {
+         say(why, why_size, "the stencil attachment (%s) was made without "
+                            "MTLTextureUsageRenderTarget, so the GPU was never told it "
+                            "could be drawn into", t->format_name);
+         return -1;
+      }
    }
 
 

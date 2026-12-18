@@ -167,36 +167,12 @@ texture_fits(const struct rwa_texture *t, const struct rwa_slot *s, const char *
    if (match == RWA_TEXTURE_SHAPE_ZERO)
       return true;
 
-   /*
-    * A COMPARISON NEEDS A DEPTH TEXTURE, and this is Metal's own rule rather than a
-    * caution: sample_compare is declared on depth2d and depth2d_array and on nothing
-    * else, so a colour texture bound under one is a caller's mistake and Metal itself
-    * catches it.
-    *
-    * It is checked here because the Adreno does not. The first device run of
-    * tools/air/sampcheck.py's comparison cases put a shadow sample over an
-    * r32g32b32a32_float texture, which is what the harness bound, and every case came
-    * back with THE TEXEL -- 101 where a comparison must answer 0 or 1, and for
-    * compare_func::always and compare_func::never too, which no compare function and no
-    * clamped reference can explain. The chain above it was all correct and the device
-    * log says so: ir3 emitted the shadow form (`samgq.s ... s#0, t#0`), air_run reported
-    * `APPLIED (a shadow sample reads this slot)` for all 32, and fd6_sampler_state_create
-    * writes A6XX_TEX_SAMP_1_COMPARE_FUNC whenever compare_mode is set. The texture unit
-    * does the comparison in its depth path and a colour format never enters it.
-    *
-    * A shadow lookup that answers the texel instead of 0 or 1 is the exact shape of
-    * wrongness this port refuses on principle, and the hardware will not say no, so the
-    * library does.
+   /* Metal does not fail a comparison that finds a colour texture bound under a
+    * depth2d. The 2026-12-18 native probe bound RGBA8Unorm and RGBA8Unorm_sRGB
+    * textures there; every compare function and reference returned the converted
+    * texel and the command buffer completed. Adreno's texture unit answers the
+    * same way when the shadow form reaches it, so the binding goes through.
     */
-   if (s->shadow && !format_is_depth_stencil(t->res->format)) {
-      say(why, why_size, "%s samples texture %u with a comparison and the texture bound "
-                         "there is %s, which is a colour format: Metal declares "
-                         "sample_compare on depth2d alone, and this GPU answers a "
-                         "comparison of a colour texture with the texel instead of 0 or 1",
-          name, index, t->format_name);
-      return false;
-   }
-
    /* The element type, which Metal writes into the shader's own type and the API into
     * the pixel format. Integer formats are exactly the ones a shader must read as
     * integers: the bits of a float read as a uint, or a uint fed through a format's

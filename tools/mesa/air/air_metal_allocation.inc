@@ -456,6 +456,39 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
    if (depth_stencil)
       write = false;
 
+   /* Metal's stencil-only format has no storage on this GPU: stencil exists on an Adreno
+    * only beside a depth channel, which is why fd_pipe2depth (freedreno_util.c) answers
+    * Z16, the Z24/32-plus-S8 combinations and nothing for PIPE_FORMAT_S8_UINT, and why
+    * every Stencil8 texture Genshin asked for -- the full-screen one of its main passes
+    * included -- came back refused no matter what its usage said. What the hardware does
+    * have is the combined formats, so that is the storage here: one texel carries a depth
+    * channel nothing writes and the stencil byte the pass tests, exactly the arrangement
+    * GL drivers make of the same silicon. The substitution is in the resource alone. The
+    * shape the caller sees keeps pixel format 253, so the pipeline check still compares
+    * stencil against stencil; the aspect readback already goes through util_format's
+    * unpackers, where unpack_s_8uint of the combined format is the same byte. Sampling is
+    * the one use that cannot be honest -- a stencil sample on Metal reads the byte and a
+    * sampler of this storage reads depth -- so the texture is never given the sampler
+    * binding, and a shader that does bind it is refused at the draw with that sentence. */
+   bool stencil_only = fmt->pipe == PIPE_FORMAT_S8_UINT;
+   /* Depth32Float takes the same storage, and for the other half of one reason: Metal
+    * lets a pass carry its depth and stencil in TWO textures (a Depth32Float beside a
+    * Stencil8 is Unity's main scene pass), while this GPU keeps stencil nowhere but in
+    * a combined depth texel. The pass's zsbuf is the depth texture, so a Depth32Float
+    * texture that may ever share a pass with a stencil attachment has to have the
+    * stencil channel in its memory already -- and which ones may is not written in any
+    * usage bit, so every one does. The cost is memory and bandwidth: eight bytes a
+    * texel where four would do for depth alone. Sampling and aspect reads are
+    * unaffected, the depth channel of the combined format being the same float either
+    * way. Z32_FLOAT_S8X24_UINT rather than the Z24 combination: it is Metal's own
+    * Depth32Float_Stencil8, the one combined format this library has already allocated
+    * and rendered with, where the Z24 spelling has never existed in a Metal texture. */
+   bool depth32 = fmt->pipe == PIPE_FORMAT_Z32_FLOAT;
+   enum pipe_format storage_format =
+      (stencil_only || depth32) ? PIPE_FORMAT_Z32_FLOAT_S8X24_UINT : fmt->pipe;
+   if (stencil_only)
+      read = false;
+
    /* A compressed texture is written by the processor or by a blit from a buffer and only
     * sampled: freedreno has no image or render target binding for a block format, and Metal
     * has none either -- a pipeline whose colour attachment is a compressed format fails its
@@ -480,9 +513,15 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
                        ? (depth_stencil ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET)
                        : 0);
    if (!bind) {
-      bind = PIPE_BIND_SAMPLER_VIEW;
-      read = true;
+      if (stencil_only) {
+         bind = PIPE_BIND_DEPTH_STENCIL;
+      } else {
+         bind = PIPE_BIND_SAMPLER_VIEW;
+         read = true;
+      }
    }
+   if (stencil_only)
+      bind &= ~PIPE_BIND_SAMPLER_VIEW;
 
    /* Gallium counts a texture that is not multisampled as zero samples, not one,
     * everywhere a sample count is asked for -- and the difference is not cosmetic here.
@@ -506,7 +545,7 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
    if (!depth_stencil && !compressed &&
        !(bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHADER_IMAGE)) &&
        (!import || (import->row_bytes % 64 == 0 && import->offset % 64 == 0)) &&
-       device->screen->is_format_supported(device->screen, fmt->pipe, target,
+       device->screen->is_format_supported(device->screen, storage_format, target,
                                            query_samples, query_samples,
                                            bind | PIPE_BIND_RENDER_TARGET)) {
       bind |= PIPE_BIND_RENDER_TARGET;
@@ -523,9 +562,9 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
     * refused at the bind with its own sentence -- which is the use that cannot be honoured
     * rather than every use. */
    if (depth_stencil && (bind & PIPE_BIND_SAMPLER_VIEW) && (bind & PIPE_BIND_DEPTH_STENCIL) &&
-       !device->screen->is_format_supported(device->screen, fmt->pipe, target,
+       !device->screen->is_format_supported(device->screen, storage_format, target,
                                             query_samples, query_samples, bind) &&
-       device->screen->is_format_supported(device->screen, fmt->pipe, target,
+       device->screen->is_format_supported(device->screen, storage_format, target,
                                            query_samples, query_samples,
                                            bind & ~PIPE_BIND_SAMPLER_VIEW)) {
       bind &= ~PIPE_BIND_SAMPLER_VIEW;
@@ -542,7 +581,7 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
     * caps->fake_sw_msaa, which asks the frontend to pretend with one sample).
     */
 
-   if (!device->screen->is_format_supported(device->screen, fmt->pipe, target,
+   if (!device->screen->is_format_supported(device->screen, storage_format, target,
                                             query_samples, query_samples, bind)) {
       char ms[48] = "";
       if (query_samples)
@@ -570,7 +609,7 @@ texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
    texture->imported = import != NULL;
 
    struct pipe_resource templ = {
-      .target = target, .format = fmt->pipe,
+      .target = target, .format = storage_format,
       .width0 = width, .height0 = height, .depth0 = depth,
       .array_size = array_size, .last_level = mips - 1, .nr_samples = query_samples,
       .bind = bind, .usage = PIPE_USAGE_DEFAULT };
