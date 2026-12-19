@@ -1013,6 +1013,15 @@ struct rwa_alpha_state_entry {
    void *cso;
 };
 
+struct rwa_rast_state_entry {
+   uint64_t tick;
+   uint32_t flags;
+   uint32_t bias_bits;
+   uint32_t slope_bits;
+   uint32_t clamp_bits;
+   void *cso;
+};
+
 struct rwa_render {
    unsigned filter_count, filter_slot;
    struct rwa_filter_pair *filter_pairs;
@@ -1055,12 +1064,14 @@ struct rwa_render {
    unsigned alpha_func;
    uint64_t alpha_tick;
    struct rwa_alpha_state_entry alpha_states[8];
-   /* Rasterizer states indexed by the pass's clip volume, the provoking vertex and
-    * scissor enable: [OpenGL mode][last provoking vertex][scissor]. The first axis is
-    * draw state on purpose; GLD writes openGLModeEnabled into the pipeline too, but the
-    * measured clip-volume switch is the render pass property.
+   /* Pipeline-fixed rasterizer properties and an 8-slot LRU cache of Gallium rasterizer
+    * CSOs keyed by dynamic encoder state (GL clip volume, provoking vertex, scissor, cull
+    * mode, front-facing winding, fill mode, and depth bias).
     */
-   void *rast[2][2][2];
+   unsigned rast_clip_planes;
+   bool rast_multisample;
+   uint64_t rast_tick;
+   struct rwa_rast_state_entry rast_states[8];
    struct pipe_resource *vbuf;        /* the full-screen quad, for the generated stage */
 
    /* What the vertex descriptor was turned into, empty for a stage that fetches no

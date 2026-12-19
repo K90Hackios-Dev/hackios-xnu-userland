@@ -229,12 +229,18 @@ static_assert(sizeof(struct rwa_render_info) == 116 &&
                  offsetof(struct rwa_render_info, blend_enabled_mask) == 108,
               "struct rwa_render_info is not the shape annibalemetal.m asserts, and this "
               "one the LIBRARY writes into: a driver with a shorter one is overrun");
-static_assert(sizeof(struct rwa_draw) == 352 &&
+static_assert(sizeof(struct rwa_draw) == 376 &&
                  offsetof(struct rwa_draw, resolve_yinvert_mask) == 324 &&
                  offsetof(struct rwa_draw, pass_opengl_mode_enabled) == 328 &&
                  offsetof(struct rwa_draw, point_coord_yflip_enabled) == 332 &&
                  offsetof(struct rwa_draw, alpha_test_reference) == 336 &&
-                 offsetof(struct rwa_draw, stencil) == 344,
+                 offsetof(struct rwa_draw, stencil) == 344 &&
+                 offsetof(struct rwa_draw, cull_mode) == 352 &&
+                 offsetof(struct rwa_draw, front_facing_winding) == 356 &&
+                 offsetof(struct rwa_draw, triangle_fill_mode) == 360 &&
+                 offsetof(struct rwa_draw, depth_bias) == 364 &&
+                 offsetof(struct rwa_draw, depth_bias_slope_scale) == 368 &&
+                 offsetof(struct rwa_draw, depth_bias_clamp) == 372,
               "struct rwa_draw is not the shape annibalemetal.m asserts: pass state was "
               "inserted in the middle, or only one of the two copies was rebuilt");
 
@@ -436,32 +442,14 @@ render_create_gallium_states(struct rwa_device *device, struct rwa_render *rende
     * shader's [[clip_distance]] outputs are all active, which is the old behaviour this
     * library measured; GLD writes the enable mask of the GL state and expects planes
     * outside it to stay disabled even when the translated shader exports the distances.
-    * The mask itself is pipeline state, but the GL clip volume is pass state, so both
-    * rasterizer forms exist beside each other.
+    * Rasterizer CSOs are built lazily in rast_state_for_draw() because cull mode, winding,
+    * fill mode, depth bias, scissor, provoking vertex and GL clip volume are encoder state.
     */
-   unsigned clip_planes = render->shape.opengl_mode_enabled
+   render->rast_clip_planes = render->shape.opengl_mode_enabled
       ? render->shape.clip_distance_enable_mask
       : BITFIELD_MASK(render->vinfo.clip_distances);
-   unsigned missing_rast = 0;
-   for (unsigned gl = 0; gl < 2; gl++) {
-      for (unsigned last = 0; last < 2; last++) {
-         for (unsigned scissor = 0; scissor < 2; scissor++) {
-            struct pipe_rasterizer_state rast_state = {
-               .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
-               .depth_clip_near = 1, .depth_clip_far = 1,
-               .clip_halfz = gl ? 0 : 1,
-               .clip_plane_enable = clip_planes,
-               .point_smooth = render->shape.point_smooth_enabled ? 1 : 0,
-               .rasterizer_discard = render->shape.rasterization_disabled ? 1 : 0,
-               .multisample = samples > 1, .line_width = 1.0f,
-               .flatshade_first = last ? 0 : 1, .scissor = scissor ? 1 : 0 };
-            render->rast[gl][last][scissor] =
-               device->pipe->create_rasterizer_state(device->pipe, &rast_state);
-            missing_rast += render->rast[gl][last][scissor] == NULL;
-         }
-      }
-   }
-   if (!render->blend || !render->dsa || missing_rast) {
+   render->rast_multisample = samples > 1;
+   if (!render->blend || !render->dsa) {
       say(why, why_size, "%s would not make the fixed render state", rwa_device_name(device));
       return false;
    }
@@ -1000,11 +988,10 @@ rwa_render_destroy(struct rwa_render *render)
          pipe->delete_depth_stencil_alpha_state(pipe, render->alpha_states[i].cso);
    }
    pipe->bind_rasterizer_state(pipe, NULL);
-   for (unsigned gl = 0; gl < 2; gl++)
-      for (unsigned last = 0; last < 2; last++)
-         for (unsigned scissor = 0; scissor < 2; scissor++)
-            if (render->rast[gl][last][scissor])
-               pipe->delete_rasterizer_state(pipe, render->rast[gl][last][scissor]);
+   for (unsigned i = 0; i < ARRAY_SIZE(render->rast_states); i++) {
+      if (render->rast_states[i].cso)
+         pipe->delete_rasterizer_state(pipe, render->rast_states[i].cso);
+   }
    if (render->velem) {
       /* Unbound before deleted, and the vertex buffer unbound with it: the context holds
        * a reference of its own to whatever is bound there (set_vertex_buffers took it),

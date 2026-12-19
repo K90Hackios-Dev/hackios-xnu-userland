@@ -793,6 +793,20 @@ struct rwa_draw {
 	 * answer. APPENDED, for the reason every field above is.
 	 */
 	struct rwa_texture *stencil;
+
+	/*
+	 * Dynamic rasterizer state from MTLRenderCommandEncoder: -setCullMode:,
+	 * -setFrontFacingWinding:, -setTriangleFillMode:, and -setDepthBias:slopeScale:clamp:.
+	 * Zero-initialisation matches Metal's encoder defaults (MTLCullModeNone,
+	 * MTLWindingClockwise, MTLTriangleFillModeFill, and zero bias/slope/clamp).
+	 * Appended at the tail to preserve every existing field offset.
+	 */
+	unsigned cull_mode;
+	unsigned front_facing_winding;
+	unsigned triangle_fill_mode;
+	float depth_bias;
+	float depth_bias_slope_scale;
+	float depth_bias_clamp;
 };
 
 int rwa_render_clear(struct rwa_device *, const struct rwa_draw *, char *, size_t);
