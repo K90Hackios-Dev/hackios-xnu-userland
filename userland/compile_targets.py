@@ -81,6 +81,7 @@ TARGETS = [
     {"name": "annsig", "type": "exe", "sources": ["src/apps/annsig.m"], "flags": ["-O1"]},
     {"name": "framewatch", "type": "exe", "sources": ["src/apps/framewatch.m"], "flags": ["-O1"]},
     {"name": "lsprobe", "type": "exe", "sources": ["src/apps/lsprobe.m"], "flags": ["-O1", "-framework", "Foundation"]},
+    {"name": "orientd", "type": "exe", "sources": ["src/apps/orientd.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
     {
         "name": "photoimport",
         "type": "exe",
