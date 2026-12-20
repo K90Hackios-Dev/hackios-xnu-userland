@@ -49,7 +49,7 @@ struct service_stub {
 };
 
 static dispatch_queue_t scheduled_hid_queue;
-static struct service_stub stubs[4];
+static struct service_stub stubs[8];
 static unsigned stub_count;
 static struct service_stub *prox_stub;
 static dispatch_semaphore_t done_sem;
@@ -94,7 +94,11 @@ fixture_open(const char *path, int flags, ...)
 static int
 fixture_ioctl(int fd, unsigned long op, ...)
 {
-    assert(fd == 8 && op == _IOR('S', 6, struct wire_state));
+    assert(fd == 8);
+    if (op == ANNIBALE_SENSORS_GET_ACCEL_V2 || op == ANNIBALE_SENSORS_GET_GYRO_V2) {
+        errno = EAGAIN;
+        return -1;
+    }
     struct wire_state w = { 0 };
     w.sample.timestamp = 500;
     w.sample.als_lux = 42;
@@ -103,7 +107,14 @@ fixture_ioctl(int fd, unsigned long op, ...)
     w.prox_time = 500;
     va_list args;
     va_start(args, op);
-    memcpy(va_arg(args, void *), &w, sizeof(w));
+    if (op == ANNIBALE_SENSORS_GET_ENVIRONMENT_V2) {
+        struct annibale_environment_snapshot_v2 v2 = { 0 };
+        memcpy(&v2.front, &w, sizeof(w));
+        memcpy(va_arg(args, void *), &v2, sizeof(v2));
+    } else {
+        assert(op == ANNIBALE_SENSORS_GET_ENVIRONMENT_V1);
+        memcpy(va_arg(args, void *), &w, sizeof(w));
+    }
     va_end(args);
     return 0;
 }
@@ -155,7 +166,7 @@ IOHIDVirtualServiceClientCreateWithCallbacks(IOHIDEventSystemClientRef c, CFDict
 {
     (void)c;
     assert(scheduled_hid_queue != NULL);
-    assert(stub_count < 4);
+    assert(stub_count < 8);
     struct service_stub *st = &stubs[stub_count++];
     st->cb = cb;
     st->target = target;

@@ -37,6 +37,7 @@ struct wire_state {
 };
 _Static_assert(sizeof(struct wire_state) == 48, "environment ioctl ABI");
 static struct wire_state wire;
+static struct annibale_environment_snapshot_v2 wire2;
 static int ioctl_error, legacy_read, sys_lux = -1, sys_prox = -1;
 static unsigned preads, sysctls;
 
@@ -46,14 +47,20 @@ static int fixture_open(const char *path, int flags, ...) {
     return 8;
 }
 static int fixture_ioctl(int fd, unsigned long op, ...) {
-    assert(fd == 8 && op == _IOR('S', 6, struct wire_state));
+    assert(fd == 8);
     if (ioctl_error) {
         errno = ioctl_error;
         return -1;
     }
     va_list args;
     va_start(args, op);
-    memcpy(va_arg(args, void *), &wire, sizeof(wire));
+    if (op == ANNIBALE_SENSORS_GET_ENVIRONMENT_V2) {
+        memcpy(&wire2.front, &wire, sizeof(wire));
+        memcpy(va_arg(args, void *), &wire2, sizeof(wire2));
+    } else {
+        assert(op == ANNIBALE_SENSORS_GET_ENVIRONMENT_V1);
+        memcpy(va_arg(args, void *), &wire, sizeof(wire));
+    }
     va_end(args);
     return 0;
 }
@@ -115,6 +122,7 @@ struct service_capture {
     void *target, *refcon;
     IOHIDServiceClientRef service;
     unsigned deliveries;
+    uint32_t values[8];
     struct payload last;
 };
 static struct service_capture light, proximity, screen;
@@ -142,6 +150,7 @@ Boolean IOHIDVirtualServiceClientDispatchEvent(IOHIDServiceClientRef service, IO
     assert(s == &proximity || s == &light);
     s->last = unpack(ev);
     assert(s->last.kind == (s == &light ? HID_EVENT_TYPE_ALS : HID_EVENT_TYPE_PROXIMITY));
+    s->values[s->deliveries % 8] = s->last.value;
     ++s->deliveries;
     return true;
 }
@@ -270,6 +279,34 @@ static void test_mode(void) {
     assert(proximity.deliveries == 4 && proximity.last.at == 303);
 }
 
+static void test_edges(void) {
+    wire2.generation = 7;
+    wire.prox_time = 401;
+    wire.sample.prox_near = 0;
+    poll();
+    assert(proximity.deliveries == 1 && proximity.values[0] == 0);
+
+    wire2.edge_count = 2;
+    wire2.edges[0] = (struct annibale_environment_edge_v1){402, 0, 1};
+    wire2.edges[1] = (struct annibale_environment_edge_v1){403, 1, 0};
+    wire.prox_time = 403;
+    wire.sample.prox_near = 0;
+    poll();
+    assert(proximity.deliveries == 3);
+    assert(proximity.values[0] == 0 && proximity.values[1] == PROXIMITY_MASK_NEAR &&
+        proximity.values[2] == 0);
+
+    poll();
+    assert(proximity.deliveries == 3);
+
+    wire2.edge_count = 3;
+    wire2.edges[2] = (struct annibale_environment_edge_v1){405, 2, 1};
+    wire.prox_time = 405;
+    wire.sample.prox_near = 1;
+    poll();
+    assert(proximity.deliveries == 4 && proximity.values[3] == PROXIMITY_MASK_NEAR);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     IOHIDEventSystemClientRef client = (IOHIDEventSystemClientRef)CFSTR("client");
@@ -279,6 +316,8 @@ int main(int argc, char **argv) {
         test_snapshot();
     } else if (strcmp(argv[1], "mode") == 0) {
         test_mode();
+    } else if (strcmp(argv[1], "edges") == 0) {
+        test_edges();
     } else {
         test_legacy();
     }
@@ -296,6 +335,6 @@ with tempfile.TemporaryDirectory(prefix="input26-environment-") as tmp:
     subprocess.run(["cc", "-Os", "-fblocks", "-I", str(SOURCE), "-Wl,-dead_strip",
                     "-Wl,-undefined,dynamic_lookup", "-framework", "CoreFoundation", "-framework",
                     "IOKit", str(source), "-o", str(binary)], check=True)
-    for scenario in ("snapshot", "legacy", "mode"):
+    for scenario in ("snapshot", "legacy", "mode", "edges"):
         subprocess.run([str(binary), scenario], check=True, timeout=15)
 print("PASS: per-service environment dispatch, timestamps, invalidation and legacy input")

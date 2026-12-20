@@ -69,6 +69,10 @@ extern IOHIDEventRef IOHIDEventCreateAmbientLightSensorEvent(CFAllocatorRef allo
     uint32_t options);
 extern IOHIDEventRef IOHIDEventCreateProximtyEvent(CFAllocatorRef allocator, uint64_t time, uint32_t detection_mask,
     uint32_t options);
+extern IOHIDEventRef IOHIDEventCreateAccelerometerEvent(CFAllocatorRef allocator, uint64_t time,
+    double x, double y, double z, uint32_t options);
+extern IOHIDEventRef IOHIDEventCreateGyroEvent(CFAllocatorRef allocator, uint64_t time,
+    double x, double y, double z, uint32_t options);
 extern void IOHIDEventAppendEvent(IOHIDEventRef parent, IOHIDEventRef child, uint32_t options);
 extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFIndex value);
 extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double value);
@@ -81,8 +85,13 @@ extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double 
 #define HID_PAGE_APPLE_VENDOR           0xff00  /* kHIDPage_AppleVendor */
 #define HID_USAGE_APPLE_ALS             0x0004  /* kHIDUsage_AppleVendor_AmbientLightSensor */
 #define HID_USAGE_APPLE_PROXIMITY       0x0008  /* 23G90 backboardd proximity service usage */
+#define HID_USAGE_APPLE_ACCEL           0x0003
+#define HID_USAGE_APPLE_GYRO            0x0009
+#define HID_USAGE_APPLE_COMPASS         0x000a
 #define HID_EVENT_TYPE_ALS              12      /* kIOHIDEventTypeAmbientLightSensor */
 #define HID_EVENT_TYPE_PROXIMITY        14      /* kIOHIDEventTypeProximity */
+#define HID_EVENT_TYPE_ACCEL            13
+#define HID_EVENT_TYPE_GYRO             20
 #define HID_USAGE_POWER                 0x30    /* the lock button */
 #define HID_USAGE_MENU                  0x40    /* the home button */
 #define HID_USAGE_VOLUME_UP             0xe9
@@ -132,6 +141,40 @@ struct annibale_environment_snapshot_v1 {
 #define ANNIBALE_SENSORS_GET_ENVIRONMENT_V1 _IOR('S', 6, struct annibale_environment_snapshot_v1)
 _Static_assert(sizeof(struct annibale_environment_snapshot_v1) == 48, "environment snapshot ABI");
 
+struct annibale_environment_edge_v1 {
+	uint64_t received_at;
+	uint32_t sequence;
+	uint32_t near;
+};
+
+struct annibale_environment_snapshot_v2 {
+	struct annibale_environment_snapshot_v1 front;
+	uint64_t generation;
+	uint64_t back_received_at;
+	uint32_t back_als_lux;
+	uint32_t back_raw;
+	uint32_t valid;
+	uint32_t edge_count;
+	struct annibale_environment_edge_v1 edges[4];
+};
+#define ANNIBALE_SENSORS_GET_ENVIRONMENT_V2 _IOR('S', 9, struct annibale_environment_snapshot_v2)
+_Static_assert(sizeof(struct annibale_environment_snapshot_v2) == 144, "environment v2 ABI");
+
+struct annibale_motion_snapshot_v1 {
+	uint64_t received_at;
+	uint64_t ssc_status;
+	uint32_t sequence;
+	int32_t xyz_milli[3];
+};
+
+struct annibale_motion_snapshot_v2 {
+	struct annibale_motion_snapshot_v1 sample;
+	uint64_t ssc_ticks;
+	uint64_t flags;
+};
+#define ANNIBALE_SENSORS_GET_ACCEL_V2 _IOR('S', 4, struct annibale_motion_snapshot_v2)
+#define ANNIBALE_SENSORS_GET_GYRO_V2  _IOR('S', 5, struct annibale_motion_snapshot_v2)
+
 _Static_assert(sizeof(struct annibale_sensor_sample) == 32, "annibale sensor sample size");
 
 #define MAX_FINGERS     10
@@ -169,6 +212,47 @@ struct service {
 };
 
 static dispatch_queue_t hid_callback_queue;
+static _Atomic int64_t motion_report_interval_us[2] = { -1, -1 };
+static uint64_t motion_last_dispatch_us[2];
+
+static int
+motion_index(uint32_t event_type)
+{
+	return event_type == HID_EVENT_TYPE_ACCEL ? 0 :
+	    event_type == HID_EVENT_TYPE_GYRO ? 1 : -1;
+}
+
+static uint64_t
+motion_now_us(void)
+{
+	static mach_timebase_info_data_t base;
+	if (base.denom == 0) {
+		mach_timebase_info(&base);
+	}
+	return mach_absolute_time() * base.numer / base.denom / 1000;
+}
+
+static bool
+motion_dispatch_due(uint32_t event_type)
+{
+	int index = motion_index(event_type);
+	if (index < 0) {
+		return false;
+	}
+	int64_t interval = atomic_load(&motion_report_interval_us[index]);
+	if (interval == 0) {
+		return false;
+	}
+	if (interval < 0) {
+		return true;
+	}
+	uint64_t now = motion_now_us();
+	if (now - motion_last_dispatch_us[index] < (uint64_t)interval) {
+		return false;
+	}
+	motion_last_dispatch_us[index] = now;
+	return true;
+}
 
 static CFTypeRef
 service_copy_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key)
@@ -218,6 +302,18 @@ create_prox_event(uint64_t ts, bool near)
 	return event;
 }
 
+static bool
+dispatch_prox_event(IOHIDServiceClientRef service, uint64_t ts, bool near)
+{
+	IOHIDEventRef event = create_prox_event(ts, near);
+	bool sent = false;
+	if (event) {
+		sent = IOHIDVirtualServiceClientDispatchEvent(service, event);
+		CFRelease(event);
+	}
+	return sent;
+}
+
 static IOHIDEventRef
 service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service,
     uint32_t type, __unused IOHIDEventRef matching, __unused uint32_t options)
@@ -249,6 +345,29 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
     struct service *srv = (struct service *)refcon;
     if (key && value && srv && srv->properties) {
         CFDictionarySetValue(srv->properties, key, value);
+    }
+    if (key && value && srv) {
+        int index = motion_index(srv->sensor_event_type);
+        if (index >= 0 && CFGetTypeID(key) == CFStringGetTypeID()) {
+            char name[64] = "?";
+            CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
+            say("input26: motion property %s type=%lu service=%p\n", name,
+                (unsigned long)CFGetTypeID(value), (void *)service);
+        }
+        if (index >= 0 && CFEqual(key, CFSTR("ReportInterval")) &&
+            CFGetTypeID(value) == CFNumberGetTypeID()) {
+            double asked = -1;
+            if (CFNumberGetValue(value, kCFNumberDoubleType, &asked) && asked >= 0 &&
+                asked < 4294967295.0) {
+                atomic_store(&motion_report_interval_us[index], (int64_t)asked);
+                say("input26: motion report interval service=%p us=%.0f\n",
+                    (void *)service, asked);
+            }
+        }
+        if (index >= 0 && CFEqual(key, CFSTR("Shake"))) {
+            say("input26: motion shake property service=%p type=%lu\n",
+                (void *)service, (unsigned long)CFGetTypeID(value));
+        }
     }
     if (key && value && CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) &&
         CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value)) {
@@ -360,6 +479,10 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
         made->sensor_event_type = HID_EVENT_TYPE_ALS;
     } else if (page == HID_PAGE_APPLE_VENDOR && usage == HID_USAGE_APPLE_PROXIMITY) {
         made->sensor_event_type = HID_EVENT_TYPE_PROXIMITY;
+    } else if (page == HID_PAGE_APPLE_VENDOR && usage == HID_USAGE_APPLE_ACCEL) {
+        made->sensor_event_type = HID_EVENT_TYPE_ACCEL;
+    } else if (page == HID_PAGE_APPLE_VENDOR && usage == HID_USAGE_APPLE_GYRO) {
+        made->sensor_event_type = HID_EVENT_TYPE_GYRO;
     }
     CFRelease(pair);
     CFRelease(pairs);
@@ -593,24 +716,50 @@ send_button(IOHIDServiceClientRef buttons, const struct annibale_touch *t)
 }
 
 static bool
-read_environment(struct annibale_environment_snapshot_v1 *env, bool als_registered)
+read_environment(struct annibale_environment_snapshot_v1 *env,
+    struct annibale_environment_snapshot_v2 *env2, bool als_registered)
 {
 	static int fd = -1;
 	static bool legacy;
+	static bool said_v2, said_v1;
+	memset(env2, 0, sizeof(*env2));
 	if (fd < 0) {
 		fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
 	}
 	if (fd >= 0 && !legacy) {
-		if (ioctl(fd, ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, env) == 0) {
+		if (ioctl(fd, ANNIBALE_SENSORS_GET_ENVIRONMENT_V2, env2) == 0) {
+			if (!said_v2) {
+				say("input26: environment v2 generation=%llu edges=%u\n",
+				    (unsigned long long)env2->generation, env2->edge_count);
+				said_v2 = true;
+			}
+			*env = env2->front;
+			return true;
+		}
+		if (errno == ENXIO || errno == EBADF) {
+			close(fd);
+			fd = -1;
+			memset(env, 0, sizeof(*env));
 			return true;
 		}
 		if (errno != ENOTTY) {
-			if (errno == ENXIO || errno == EBADF) {
-				close(fd);
-				fd = -1;
-				memset(env, 0, sizeof(*env));
-				return true;
+			return false;
+		}
+		if (ioctl(fd, ANNIBALE_SENSORS_GET_ENVIRONMENT_V1, env) == 0) {
+			if (!said_v1) {
+				say("input26: environment v1 fallback\n");
+				said_v1 = true;
 			}
+			env2->front = *env;
+			return true;
+		}
+		if (errno == ENXIO || errno == EBADF) {
+			close(fd);
+			fd = -1;
+			memset(env, 0, sizeof(*env));
+			return true;
+		}
+		if (errno != ENOTTY) {
 			return false;
 		}
 		legacy = true;
@@ -621,6 +770,7 @@ read_environment(struct annibale_environment_snapshot_v1 *env, bool als_register
 		uint64_t ts = env->sample.timestamp ? env->sample.timestamp : mach_absolute_time();
 		env->als_received_at = (env->sample.source_flags & SENSOR_SRC_ALS_PUBLISH) ? ts : 0;
 		env->prox_received_at = ts;
+		env2->front = *env;
 		return true;
 	}
 
@@ -628,6 +778,7 @@ read_environment(struct annibale_environment_snapshot_v1 *env, bool als_register
 	pthread_mutex_lock(&environment_lock);
 	*env = cached_environment;
 	pthread_mutex_unlock(&environment_lock);
+	env2->front = *env;
 	bool updated = false;
 	int value;
 	size_t size = sizeof(value);
@@ -646,7 +797,14 @@ read_environment(struct annibale_environment_snapshot_v1 *env, bool als_register
 		env->prox_received_at = mach_absolute_time();
 		updated = true;
 	}
+	env2->front = *env;
 	return updated;
+}
+
+static bool
+sequence_after(uint32_t sequence, uint32_t previous)
+{
+	return (int32_t)(sequence - previous) > 0;
 }
 
 static void
@@ -655,9 +813,13 @@ poll_environment(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_se
 	static uint32_t last_als_lux = UINT32_MAX;
 	static uint32_t last_prox_near = UINT32_MAX;
 	static uint32_t last_prox_generation;
+	static uint64_t edge_generation;
+	static uint32_t last_edge_sequence;
+	static bool edge_have_sequence, edge_generation_seen;
 	static IOHIDServiceClientRef als_service;
 	struct annibale_environment_snapshot_v1 env = { 0 };
-	if (!read_environment(&env, als_service != NULL)) {
+	struct annibale_environment_snapshot_v2 env2 = { 0 };
+	if (!read_environment(&env, &env2, als_service != NULL)) {
 		return;
 	}
 
@@ -692,26 +854,59 @@ poll_environment(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_se
 
 	int mode = atomic_load(&prox_detection_mode);
 	uint32_t mode_generation = atomic_load(&prox_mode_generation);
+	if (!edge_generation_seen || edge_generation != env2.generation) {
+		edge_generation = env2.generation;
+		edge_generation_seen = true;
+		edge_have_sequence = false;
+		if (env2.edge_count) {
+			last_edge_sequence = env2.edges[env2.edge_count - 1].sequence;
+			edge_have_sequence = true;
+		}
+	}
 	if (mode == 0) {
 		/* DetectionMode 0 explicitly disables active proximity reports. Keep the service and
 		 * its SSC subscription, but invalidate the last delivered state so a later nonzero
 		 * mode republishes the current reading even when the sensor has not changed. */
 		last_prox_near = UINT32_MAX;
 		last_prox_generation = mode_generation;
+		if (env2.edge_count) {
+			edge_generation = env2.generation;
+			edge_generation_seen = true;
+			last_edge_sequence = env2.edges[env2.edge_count - 1].sequence;
+			edge_have_sequence = true;
+		}
 		return;
+	}
+
+	if (prox_service && env2.edge_count) {
+		uint32_t first = 0;
+		if (edge_have_sequence) {
+			while (first < env2.edge_count &&
+			    !sequence_after(env2.edges[first].sequence, last_edge_sequence)) {
+				first++;
+			}
+		}
+		for (uint32_t i = first; i < env2.edge_count; i++) {
+			const struct annibale_environment_edge_v1 *edge = &env2.edges[i];
+			if (!dispatch_prox_event(prox_service, edge->received_at, edge->near != 0)) {
+				break;
+			}
+			say("input26: dispatched proximity edge near=%u seq=%u (mode=%#x)\n",
+			    edge->near, edge->sequence, mode);
+			last_prox_near = edge->near;
+			last_edge_sequence = edge->sequence;
+			last_prox_generation = mode_generation;
+			edge_have_sequence = true;
+		}
 	}
 	if (!env.prox_received_at) {
 		last_prox_near = UINT32_MAX;
 	} else if (prox_service && (env.sample.prox_near != last_prox_near ||
 	    mode_generation != last_prox_generation)) {
-		IOHIDEventRef ev = create_prox_event(env.prox_received_at, env.sample.prox_near != 0);
-		if (ev) {
-			if (IOHIDVirtualServiceClientDispatchEvent(prox_service, ev)) {
-				say("input26: dispatched proximity near=%u (mode=%#x)\n", env.sample.prox_near, mode);
-				last_prox_near = env.sample.prox_near;
-				last_prox_generation = mode_generation;
-			}
-			CFRelease(ev);
+		if (dispatch_prox_event(prox_service, env.prox_received_at, env.sample.prox_near != 0)) {
+			say("input26: dispatched proximity near=%u (mode=%#x)\n", env.sample.prox_near, mode);
+			last_prox_near = env.sample.prox_near;
+			last_prox_generation = mode_generation;
 		}
 	}
 }
@@ -729,6 +924,124 @@ start_sensors_poller(dispatch_queue_t queue, IOHIDEventSystemClientRef client, I
 		poll_environment(client, prox_service);
 	});
 	dispatch_resume(timer);
+}
+
+static IOHIDServiceClientRef motion_accel_service;
+static IOHIDServiceClientRef motion_gyro_service;
+static uint32_t last_accel_sequence;
+static uint32_t last_gyro_sequence;
+
+static IOHIDEventRef
+create_motion_event(uint32_t type, uint64_t ts, double x, double y, double z)
+{
+	IOHIDEventRef event;
+	if (type == HID_EVENT_TYPE_ACCEL) {
+		event = IOHIDEventCreateAccelerometerEvent(NULL, ts, x, y, z, 0);
+	} else {
+		event = IOHIDEventCreateGyroEvent(NULL, ts, x, y, z, 0);
+	}
+	if (!event) {
+		return NULL;
+	}
+	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
+	if (type == HID_EVENT_TYPE_ACCEL) {
+		IOHIDEventSetIntegerValue(event, 0xd0003, 0);
+	}
+	return event;
+}
+
+static bool
+dispatch_motion_event(IOHIDServiceClientRef service, uint32_t type,
+    const struct annibale_motion_snapshot_v2 *sample)
+{
+	double x, y, z;
+	if (type == HID_EVENT_TYPE_ACCEL) {
+		x = -(double)sample->sample.xyz_milli[0] / 1000.0 / 9.80665;
+		y = -(double)sample->sample.xyz_milli[1] / 1000.0 / 9.80665;
+		z = -(double)sample->sample.xyz_milli[2] / 1000.0 / 9.80665;
+	} else {
+		x = (double)sample->sample.xyz_milli[0] / 1000.0;
+		y = (double)sample->sample.xyz_milli[1] / 1000.0;
+		z = (double)sample->sample.xyz_milli[2] / 1000.0;
+	}
+	IOHIDEventRef event = create_motion_event(type, sample->sample.received_at, x, y, z);
+	if (!event) {
+		return false;
+	}
+	if (!motion_dispatch_due(type)) {
+		CFRelease(event);
+		return false;
+	}
+	bool sent = IOHIDVirtualServiceClientDispatchEvent(service, event);
+	CFRelease(event);
+	return sent;
+}
+
+static void
+poll_motion(void)
+{
+	static int fd = -1;
+	static bool said_missing;
+	if (fd < 0) {
+		fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
+	}
+	if (fd < 0) {
+		return;
+	}
+	struct annibale_motion_snapshot_v2 accel = { 0 }, gyro = { 0 };
+	static bool said_accel, said_gyro;
+	if (ioctl(fd, ANNIBALE_SENSORS_GET_ACCEL_V2, &accel) == 0 &&
+	    accel.sample.received_at && accel.sample.sequence != last_accel_sequence) {
+		last_accel_sequence = accel.sample.sequence;
+		if (motion_accel_service) {
+			bool sent = dispatch_motion_event(motion_accel_service, HID_EVENT_TYPE_ACCEL, &accel);
+			if (!said_accel) {
+				say("input26: motion accel seq=%u xyz=%d,%d,%d sent=%d\n", accel.sample.sequence,
+				    accel.sample.xyz_milli[0], accel.sample.xyz_milli[1],
+				    accel.sample.xyz_milli[2], sent);
+				said_accel = true;
+			}
+		}
+	} else if (errno == ENOTTY && !said_missing) {
+		say("input26: motion diagnostics disabled\n");
+		said_missing = true;
+	}
+	if (ioctl(fd, ANNIBALE_SENSORS_GET_GYRO_V2, &gyro) == 0 &&
+	    gyro.sample.received_at && gyro.sample.sequence != last_gyro_sequence) {
+		last_gyro_sequence = gyro.sample.sequence;
+		if (motion_gyro_service) {
+			bool sent = dispatch_motion_event(motion_gyro_service, HID_EVENT_TYPE_GYRO, &gyro);
+			if (!said_gyro) {
+				say("input26: motion gyro seq=%u xyz=%d,%d,%d sent=%d\n", gyro.sample.sequence,
+				    gyro.sample.xyz_milli[0], gyro.sample.xyz_milli[1],
+				    gyro.sample.xyz_milli[2], sent);
+				said_gyro = true;
+			}
+		}
+	}
+}
+
+static void
+start_motion_poller(dispatch_queue_t queue, IOHIDEventSystemClientRef client)
+{
+	atomic_store(&motion_report_interval_us[0], -1);
+	atomic_store(&motion_report_interval_us[1], -1);
+	motion_accel_service = make_service_ext(client, "Annibale accelerometer",
+	    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_ACCEL, false, false);
+	motion_gyro_service = make_service_ext(client, "Annibale gyroscope",
+	    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_GYRO, false, false);
+	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+	if (!timer) {
+		return;
+	}
+	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
+	    50 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
+	dispatch_source_set_event_handler(timer, ^{
+		poll_motion();
+	});
+	dispatch_resume(timer);
+	say("input26: motion services accel=%p gyro=%p\n",
+	    (void *)motion_accel_service, (void *)motion_gyro_service);
 }
 
 static int
@@ -800,6 +1113,7 @@ input_run(void)
         return 1;
     }
     prox_service = make_service_ext(client, "Annibale proximity sensor", HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_PROXIMITY, false, false);
+    start_motion_poller(sensor_queue, client);
     start_sensors_poller(sensor_queue, client, prox_service);
     say("input26: services registered (prox=%p, ALS pending a real source); reading %s\n", (void *)prox_service, ANNIBALE_TOUCH_DEVICE);
     device = open(ANNIBALE_TOUCH_DEVICE, O_RDONLY);
