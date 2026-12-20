@@ -10,6 +10,28 @@ import unittest
 
 
 class JobGenerationTest(unittest.TestCase):
+    def test_system_keybag_services(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            daemons = root / 'System/Library/LaunchDaemons'
+            daemons.mkdir(parents=True)
+            binary = root / 'usr/libexec/keybagd'
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            label = 'com.apple.mobile.keybagd'
+            services = {label + '.mach': True, label + '.xpc': True}
+            job = dict(Label=label, ProgramArguments=['/usr/libexec/keybagd', '-t', '15'],
+                       MachServices=services, OnDemand=True, RunAtLoad=True)
+            name = label + '.plist'
+            (daemons / name).write_bytes(plistlib.dumps(job))
+            dest = root / 'jobs'
+            subprocess.run([sys.executable, str(Path(__file__).with_name('mkjobs.py')), '--rest',
+                            str(root), str(dest)], check=True, env=dict(os.environ, ALLOW=''),
+                           stdout=subprocess.DEVNULL)
+            generated = plistlib.loads((dest / name).read_bytes())
+            self.assertEqual(generated['MachServices'], services)
+            self.assertEqual(generated['ProgramArguments'], job['ProgramArguments'])
+
     def test_wireless_accessory_jobs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
