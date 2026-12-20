@@ -82,6 +82,48 @@ item_add(void)
 	return status;
 }
 
+static int
+test_acl(bool protected_item)
+{
+	CFMutableDictionaryRef match = query();
+	CFDictionarySetValue(match, kSecAttrAccessGroup, CFSTR("hackios.keychain-test"));
+	CFDictionarySetValue(match, kSecAttrAccount, protected_item ? CFSTR("acl-presence") : CFSTR("acl-cku"));
+	CFDictionarySetValue(match, kSecUseAuthenticationUI, kSecUseAuthenticationUIFail);
+	SecAccessControlRef acl = SecAccessControlCreateWithFlags(NULL,
+	    kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, protected_item ? kSecAccessControlUserPresence : 0, NULL);
+	if (!acl) {
+		CFRelease(match);
+		return 1;
+	}
+	CFDataRef sample = CFDataCreate(NULL, (const UInt8 *)"acl-test", 8);
+	CFMutableDictionaryRef add = CFDictionaryCreateMutableCopy(NULL, 0, match);
+	CFDictionarySetValue(add, kSecAttrAccessControl, acl);
+	CFDictionarySetValue(add, kSecValueData, sample);
+	OSStatus status = SecItemAdd(add, NULL);
+	printf("keychain_test: acl presence=%d add=%d\n", protected_item, (int)status);
+	CFRelease(add);
+	CFRelease(acl);
+	bool passed = false;
+	if (status == errSecSuccess) {
+		CFTypeRef result = NULL;
+		CFDictionarySetValue(match, kSecReturnData, kCFBooleanTrue);
+		status = SecItemCopyMatching(match, &result);
+		bool equal = result && CFEqual(sample, result);
+		passed = protected_item ? status == errSecInteractionNotAllowed && !result : status == errSecSuccess && equal;
+		printf("keychain_test: read=%d equal=%d\n", (int)status, equal);
+		if (result) {
+			CFRelease(result);
+		}
+		CFDictionaryRemoveValue(match, kSecReturnData);
+		status = SecItemDelete(match);
+		printf("keychain_test: delete=%d\n", (int)status);
+		passed = passed && status == errSecSuccess;
+	}
+	CFRelease(sample);
+	CFRelease(match);
+	return passed ? 0 : 1;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -91,6 +133,9 @@ main(int argc, char **argv)
 	OSStatus status;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	if (strcmp(what, "acl") == 0 || strcmp(what, "acl-presence") == 0) {
+		return test_acl(strcmp(what, "acl-presence") == 0);
+	}
 
 	if (strcmp(what, "keep") == 0) {
 		back = item_read(&status);
