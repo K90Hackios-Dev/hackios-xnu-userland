@@ -87,7 +87,6 @@ extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double 
 #define HID_USAGE_APPLE_PROXIMITY       0x0008  /* 23G90 backboardd proximity service usage */
 #define HID_USAGE_APPLE_ACCEL           0x0003
 #define HID_USAGE_APPLE_GYRO            0x0009
-#define HID_USAGE_APPLE_COMPASS         0x000a
 #define HID_EVENT_TYPE_ALS              12      /* kIOHIDEventTypeAmbientLightSensor */
 #define HID_EVENT_TYPE_PROXIMITY        14      /* kIOHIDEventTypeProximity */
 #define HID_EVENT_TYPE_ACCEL            13
@@ -214,21 +213,22 @@ struct service {
 static dispatch_queue_t hid_callback_queue;
 static _Atomic int64_t motion_report_interval_us[2] = { -1, -1 };
 static uint64_t motion_last_dispatch_us[2];
-
-static int
-motion_index(uint32_t event_type)
+static pthread_mutex_t motion_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct annibale_motion_snapshot_v2 cached_accel;
+static struct annibale_motion_snapshot_v2 cached_gyro;
+static bool cached_accel_valid;
+static bool cached_gyro_valid;
+static IOHIDEventRef create_motion_event_from_sample(uint32_t type, const struct annibale_motion_snapshot_v2 *sample);
+static int motion_index(uint32_t event_type)
 {
-	return event_type == HID_EVENT_TYPE_ACCEL ? 0 :
-	    event_type == HID_EVENT_TYPE_GYRO ? 1 : -1;
+	return event_type == HID_EVENT_TYPE_ACCEL ? 0 : event_type == HID_EVENT_TYPE_GYRO ? 1 : -1;
 }
 
 static uint64_t
 motion_now_us(void)
 {
 	static mach_timebase_info_data_t base;
-	if (base.denom == 0) {
-		mach_timebase_info(&base);
-	}
+	if (base.denom == 0) mach_timebase_info(&base);
 	return mach_absolute_time() * base.numer / base.denom / 1000;
 }
 
@@ -322,6 +322,15 @@ service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceCli
 	if (!srv || !srv->sensor_event_type || srv->sensor_event_type != type) {
 		return NULL;
 	}
+	if (type == HID_EVENT_TYPE_ACCEL || type == HID_EVENT_TYPE_GYRO) {
+		struct annibale_motion_snapshot_v2 sample;
+		bool valid;
+		pthread_mutex_lock(&motion_lock);
+		sample = type == HID_EVENT_TYPE_ACCEL ? cached_accel : cached_gyro;
+		valid = type == HID_EVENT_TYPE_ACCEL ? cached_accel_valid : cached_gyro_valid;
+		pthread_mutex_unlock(&motion_lock);
+		return valid ? create_motion_event_from_sample(type, &sample) : NULL;
+	}
 	pthread_mutex_lock(&environment_lock);
 	struct annibale_environment_snapshot_v1 env = cached_environment;
 	pthread_mutex_unlock(&environment_lock);
@@ -348,12 +357,6 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
     }
     if (key && value && srv) {
         int index = motion_index(srv->sensor_event_type);
-        if (index >= 0 && CFGetTypeID(key) == CFStringGetTypeID()) {
-            char name[64] = "?";
-            CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
-            say("input26: motion property %s type=%lu service=%p\n", name,
-                (unsigned long)CFGetTypeID(value), (void *)service);
-        }
         if (index >= 0 && CFEqual(key, CFSTR("ReportInterval")) &&
             CFGetTypeID(value) == CFNumberGetTypeID()) {
             double asked = -1;
@@ -950,8 +953,7 @@ create_motion_event(uint32_t type, uint64_t ts, double x, double y, double z)
 	return event;
 }
 
-static bool
-dispatch_motion_event(IOHIDServiceClientRef service, uint32_t type,
+static IOHIDEventRef create_motion_event_from_sample(uint32_t type,
     const struct annibale_motion_snapshot_v2 *sample)
 {
 	double x, y, z;
@@ -964,7 +966,14 @@ dispatch_motion_event(IOHIDServiceClientRef service, uint32_t type,
 		y = (double)sample->sample.xyz_milli[1] / 1000.0;
 		z = (double)sample->sample.xyz_milli[2] / 1000.0;
 	}
-	IOHIDEventRef event = create_motion_event(type, sample->sample.received_at, x, y, z);
+	return create_motion_event(type, sample->sample.received_at, x, y, z);
+}
+
+static bool
+dispatch_motion_event(IOHIDServiceClientRef service, uint32_t type,
+    const struct annibale_motion_snapshot_v2 *sample)
+{
+	IOHIDEventRef event = create_motion_event_from_sample(type, sample);
 	if (!event) {
 		return false;
 	}
@@ -993,6 +1002,10 @@ poll_motion(void)
 	if (ioctl(fd, ANNIBALE_SENSORS_GET_ACCEL_V2, &accel) == 0 &&
 	    accel.sample.received_at && accel.sample.sequence != last_accel_sequence) {
 		last_accel_sequence = accel.sample.sequence;
+		pthread_mutex_lock(&motion_lock);
+		cached_accel = accel;
+		cached_accel_valid = true;
+		pthread_mutex_unlock(&motion_lock);
 		if (motion_accel_service) {
 			bool sent = dispatch_motion_event(motion_accel_service, HID_EVENT_TYPE_ACCEL, &accel);
 			if (!said_accel) {
@@ -1009,6 +1022,10 @@ poll_motion(void)
 	if (ioctl(fd, ANNIBALE_SENSORS_GET_GYRO_V2, &gyro) == 0 &&
 	    gyro.sample.received_at && gyro.sample.sequence != last_gyro_sequence) {
 		last_gyro_sequence = gyro.sample.sequence;
+		pthread_mutex_lock(&motion_lock);
+		cached_gyro = gyro;
+		cached_gyro_valid = true;
+		pthread_mutex_unlock(&motion_lock);
 		if (motion_gyro_service) {
 			bool sent = dispatch_motion_event(motion_gyro_service, HID_EVENT_TYPE_GYRO, &gyro);
 			if (!said_gyro) {
