@@ -25,23 +25,25 @@ extern xpc_connection_t listen_on(const char *name, dispatch_queue_t queue, uint
     __asm__("_xpc_connection_create_mach_service");
 
 static int
+bt_flag(const char *name)
+{
+	int value = 0;
+	size_t len = sizeof(value);
+	return sysctlbyname(name, &value, &len, NULL, 0) == 0 && len == sizeof(value) && value != 0;
+}
+
+static int
 wait_bt_ready(int *waited_ms)
 {
-	int ready = 0;
-	int waited = 0;
-
-	for (waited = 0; waited < 40000; waited += 50) {
-		size_t len = sizeof(ready);
-
-		if (sysctlbyname("kern.annibale.bt_ready", &ready, &len, NULL, 0) == 0 && ready != 0) {
-			break;
+	for (*waited_ms = 0; ; *waited_ms += 50) {
+		if (bt_flag("kern.annibale.bt_ready")) {
+			return 1;
+		}
+		if (bt_flag("kern.annibale.bt_ended") || *waited_ms >= 40000) {
+			return 0;
 		}
 		usleep(50 * 1000);
 	}
-	if (waited_ms != NULL) {
-		*waited_ms = waited;
-	}
-	return ready;
 }
 
 static void
@@ -58,14 +60,27 @@ answer(xpc_object_t message)
 
 	fprintf(stderr, "bluetool: %s, script %s: done (bt_ready=%d, waited %d ms)\n",
 	    id != NULL ? id : "(no id)", script != NULL ? script : "(none)", ready, waited_ms);
-	if (reply == NULL || peer == NULL) {
+	if (reply == NULL) {
 		return;
 	}
-	xpc_dictionary_set_int64(reply, "result", 0);
-	xpc_dictionary_set_int64(reply, "manufacturer", 15);
-	xpc_dictionary_set_string(reply, "firmware", "Qualcomm WCN7850, brought up by the kernel");
+	xpc_dictionary_set_int64(reply, "result", ready ? 0 : 1);
+	if (ready) {
+		xpc_dictionary_set_int64(reply, "manufacturer", 15);
+		xpc_dictionary_set_string(reply, "firmware", "Qualcomm WCN7850, brought up by the kernel");
+	}
 	xpc_dictionary_set_string(reply, "output", "");
-	xpc_connection_send_message(peer, reply);
+	if (peer != NULL && !ready && script != NULL && (!strcmp(script, "boot") || !strcmp(script, "init"))) {
+		xpc_retain(peer);
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			xpc_connection_send_message(peer, reply);
+			xpc_release(peer);
+			xpc_release(reply);
+		});
+		return;
+	}
+	if (peer != NULL) {
+		xpc_connection_send_message(peer, reply);
+	}
 	xpc_release(reply);
 }
 
@@ -73,11 +88,8 @@ int
 main(void)
 {
 	xpc_connection_t listener;
-	int waited_ms = 0;
-	int ready;
 
 	setvbuf(stderr, NULL, _IOLBF, 0);
-	ready = wait_bt_ready(&waited_ms);
 	listener = listen_on("com.apple.BlueTool", NULL, XPC_CONNECTION_MACH_SERVICE_LISTENER);
 	if (listener == NULL) {
 		fprintf(stderr, "bluetool: no mach service com.apple.BlueTool\n");
@@ -95,6 +107,6 @@ main(void)
 		xpc_connection_resume((xpc_connection_t)peer);
 	});
 	xpc_connection_resume(listener);
-	fprintf(stderr, "bluetool: serving com.apple.BlueTool (bt_ready=%d, waited %d ms)\n", ready, waited_ms);
+	fprintf(stderr, "bluetool: serving com.apple.BlueTool\n");
 	dispatch_main();
 }

@@ -475,6 +475,7 @@ rwa_depth_read(struct rwa_texture *texture, unsigned level, unsigned layer,
  * splits their batch.
  */
 int rwa_texture_thumbnail(struct rwa_texture *texture, unsigned w, unsigned h, uint8_t *rgba);
+void rwa_texture_dump(struct rwa_texture *texture);
 
 /* ANNIBALE_THUMB_RAW=1: the bytes of a thumbed texture, every level of the first layer,
  * written as binary files into the process's temporary directory, for the host to pull with
@@ -485,7 +486,7 @@ int rwa_texture_thumbnail(struct rwa_texture *texture, unsigned w, unsigned h, u
  * text file carries the Metal and pipe formats, the level geometry and the stride every level
  * was mapped at. Written once per texture object.
  */
-#define RAW_DUMP_ONCE 96
+#define RAW_DUMP_ONCE 512
 
 static void
 raw_dump_texture(struct rwa_texture *texture)
@@ -551,6 +552,22 @@ raw_dump_texture(struct rwa_texture *texture)
    fclose(manifest);
    if (count < RAW_DUMP_ONCE)
       done[count++] = texture;
+}
+
+/* The capture writer (rw_capture_vertex) dumps every texture a captured draw binds, fragment
+ * and vertex, plus the attachments it writes: thumbnailing never visits vertex textures and
+ * its once-budget can run out before the inputs that matter, so the draw's own capture is the
+ * only dump guaranteed to name the bytes the draw sampled. Same once-rule as the thumbnail
+ * path, since the table is shared. */
+void
+rwa_texture_dump(struct rwa_texture *texture)
+{
+   RWA_LOCKED;
+   if (texture && texture->chroma && texture->storage_owner)
+      texture = texture->storage_owner;
+   if (!texture || !texture->res)
+      return;
+   raw_dump_texture(texture);
 }
 
 int
