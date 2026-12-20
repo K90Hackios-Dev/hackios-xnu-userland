@@ -233,6 +233,43 @@ static void test_legacy(void) {
     check_value(&light, HID_EVENT_TYPE_ALS, light_time, 22);
 }
 
+static void set_prox_mode(int mode) {
+    CFNumberRef number = CFNumberCreate(NULL, kCFNumberIntType, &mode);
+    assert(number && proximity.callbacks);
+    assert(proximity.callbacks->setProperty(proximity.target, proximity.refcon, proximity.service,
+        CFSTR("DetectionMode"), number));
+    CFRelease(number);
+}
+
+static void test_mode(void) {
+    wire.prox_time = 301;
+    wire.sample.prox_near = 0;
+    poll();
+    assert(proximity.deliveries == 1 && proximity.last.value == 0);
+
+    wire.prox_time = 302;
+    wire.sample.prox_near = 1;
+    poll();
+    assert(proximity.deliveries == 2 && proximity.last.value == PROXIMITY_MASK_NEAR);
+
+    set_prox_mode(0);
+    wire.prox_time = 303;
+    wire.sample.prox_near = 0;
+    poll();
+    assert(proximity.deliveries == 2);
+    assert(!copy(&proximity, HID_EVENT_TYPE_PROXIMITY));
+
+    set_prox_mode(2);
+    poll();
+    assert(proximity.deliveries == 3 && proximity.last.at == 303 && proximity.last.value == 0);
+    check_value(&proximity, HID_EVENT_TYPE_PROXIMITY, 303, 0);
+
+    /* A nonzero-to-nonzero mode change republishes the current state without a sensor edge. */
+    set_prox_mode(12);
+    poll();
+    assert(proximity.deliveries == 4 && proximity.last.at == 303);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     IOHIDEventSystemClientRef client = (IOHIDEventSystemClientRef)CFSTR("client");
@@ -240,6 +277,8 @@ int main(int argc, char **argv) {
     make_service_ext(client, "Annibale proximity sensor", HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_PROXIMITY, false, false);
     if (strcmp(argv[1], "snapshot") == 0) {
         test_snapshot();
+    } else if (strcmp(argv[1], "mode") == 0) {
+        test_mode();
     } else {
         test_legacy();
     }
@@ -257,6 +296,6 @@ with tempfile.TemporaryDirectory(prefix="input26-environment-") as tmp:
     subprocess.run(["cc", "-Os", "-fblocks", "-I", str(SOURCE), "-Wl,-dead_strip",
                     "-Wl,-undefined,dynamic_lookup", "-framework", "CoreFoundation", "-framework",
                     "IOKit", str(source), "-o", str(binary)], check=True)
-    for scenario in ("snapshot", "legacy"):
+    for scenario in ("snapshot", "legacy", "mode"):
         subprocess.run([str(binary), scenario], check=True, timeout=15)
 print("PASS: per-service environment dispatch, timestamps, invalidation and legacy input")
