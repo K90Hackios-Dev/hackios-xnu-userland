@@ -99,7 +99,7 @@ extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double 
 #define FIELD_ALS_RAW_CH1               0xc0002
 #define FIELD_ALS_BRIGHTNESS_CHANGED    0xc0005
 #define FIELD_ALS_ILLUMINANCE           0xc000b
-#define PROXIMITY_MASK_NEAR             0x41
+#define PROXIMITY_MASK_NEAR             0x440
 
 #define ANNIBALE_SENSORS_DEVICE          "/dev/annibale-sensors"
 
@@ -186,7 +186,8 @@ service_copy_property(__unused void *target, void *refcon, __unused IOHIDService
  */
 #define TOUCH_MODE_WAKE         0xfe
 static _Atomic int touch_mode;
-static _Atomic int prox_detection_mode;
+static _Atomic int prox_detection_mode = -1;
+static _Atomic uint32_t prox_mode_generation;
 static pthread_mutex_t environment_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct annibale_environment_snapshot_v1 cached_environment;
 
@@ -233,6 +234,9 @@ service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceCli
 		    env.sample.clear_raw, env.sample.ir_raw);
 	}
 	if (type == HID_EVENT_TYPE_PROXIMITY && env.prox_received_at) {
+		if (atomic_load(&prox_detection_mode) == 0) {
+			return NULL;
+		}
 		return create_prox_event(env.prox_received_at, env.sample.prox_near != 0);
 	}
 	return NULL;
@@ -262,9 +266,12 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
     if (srv && srv->sensor_event_type == HID_EVENT_TYPE_PROXIMITY && key && value &&
         CFEqual(key, CFSTR("DetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
         int mode = 0;
-        CFNumberGetValue(value, kCFNumberIntType, &mode);
-        if (mode != prox_detection_mode) say("input26: proximity detection mode %#x\n", mode);
-        prox_detection_mode = mode;
+        if (CFNumberGetValue(value, kCFNumberIntType, &mode)) {
+            int previous = atomic_load(&prox_detection_mode);
+            if (mode != previous) say("input26: proximity detection mode %#x\n", mode);
+            atomic_store(&prox_detection_mode, mode);
+            atomic_fetch_add(&prox_mode_generation, 1);
+        }
     }
     return true;
 }
@@ -647,7 +654,7 @@ poll_environment(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_se
 {
 	static uint32_t last_als_lux = UINT32_MAX;
 	static uint32_t last_prox_near = UINT32_MAX;
-	static int last_prox_mode;
+	static uint32_t last_prox_generation;
 	static IOHIDServiceClientRef als_service;
 	struct annibale_environment_snapshot_v1 env = { 0 };
 	if (!read_environment(&env, als_service != NULL)) {
@@ -683,19 +690,26 @@ poll_environment(IOHIDEventSystemClientRef client, IOHIDServiceClientRef prox_se
 		}
 	}
 
-	int mode = prox_detection_mode;
-	if (!mode) {
-		last_prox_mode = 0;
+	int mode = atomic_load(&prox_detection_mode);
+	uint32_t mode_generation = atomic_load(&prox_mode_generation);
+	if (mode == 0) {
+		/* DetectionMode 0 explicitly disables active proximity reports. Keep the service and
+		 * its SSC subscription, but invalidate the last delivered state so a later nonzero
+		 * mode republishes the current reading even when the sensor has not changed. */
+		last_prox_near = UINT32_MAX;
+		last_prox_generation = mode_generation;
+		return;
 	}
 	if (!env.prox_received_at) {
 		last_prox_near = UINT32_MAX;
-	} else if (prox_service && (env.sample.prox_near != last_prox_near || (mode && !last_prox_mode))) {
+	} else if (prox_service && (env.sample.prox_near != last_prox_near ||
+	    mode_generation != last_prox_generation)) {
 		IOHIDEventRef ev = create_prox_event(env.prox_received_at, env.sample.prox_near != 0);
 		if (ev) {
 			if (IOHIDVirtualServiceClientDispatchEvent(prox_service, ev)) {
 				say("input26: dispatched proximity near=%u (mode=%#x)\n", env.sample.prox_near, mode);
 				last_prox_near = env.sample.prox_near;
-				last_prox_mode = mode;
+				last_prox_generation = mode_generation;
 			}
 			CFRelease(ev);
 		}

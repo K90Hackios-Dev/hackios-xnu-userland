@@ -11,6 +11,7 @@ CHECK = r'''
 #include "input26_service.c"
 #undef main
 #include <assert.h>
+extern CFIndex IOHIDEventGetIntegerValue(IOHIDEventRef event, uint32_t field);
 
 IOHIDEventSystemClientRef
 IOHIDEventSystemClientCreateWithType(CFAllocatorRef alloc, int type, CFDictionaryRef attrs)
@@ -42,6 +43,13 @@ IOHIDVirtualServiceClientCreateWithCallbacks(IOHIDEventSystemClientRef c, CFDict
         assert(int_property(pair, CFSTR("DeviceUsage")) == 8);
         assert(int_property(attrs, CFSTR("PrimaryUsage")) == 8);
         assert(int_property(attrs, CFSTR("Placement")) == 1);
+        IOHIDEventRef near = create_prox_event(1, true);
+        IOHIDEventRef far = create_prox_event(2, false);
+        assert(near && far);
+        assert(IOHIDEventGetIntegerValue(near, 0xe0000) == PROXIMITY_MASK_NEAR);
+        assert(IOHIDEventGetIntegerValue(far, 0xe0000) == 0);
+        CFRelease(near);
+        CFRelease(far);
         exit(0);
     }
     assert(!CFDictionaryContainsKey(attrs, CFSTR("Placement")));
