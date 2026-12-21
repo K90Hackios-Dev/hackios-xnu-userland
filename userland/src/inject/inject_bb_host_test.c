@@ -660,7 +660,7 @@ bb_fake_setup(uint8_t width)
 	bb_fake_write_fail = 0;
 	bb_fake_read_fail = 0;
 	bb_fake_orig_calls = 0;
-	make_framed(fn_pc, base, 0x200u, width == 8u ? 0xF9400100u : 0xB9400100u, 0x208u / width, insns);
+	make_framed(fn_pc, base, 0x200u, width == 8u ? 0xF9400100u : width == 1 ? 0x39400100u : 0xB9400100u, 0x208u / width, insns);
 	memcpy(bb_fake_buf + 0x100, insns, sizeof(insns));
 	return fn_pc;
 }
@@ -697,6 +697,13 @@ bb_fake_getter4(void)
 	return 3;
 }
 
+static uint8_t bb_fake_getter1(void)
+{
+	bb_fake_orig_calls++;
+	bb_fake_buf[0x200] = 1;
+	return bb_fake_buf[0x208];
+}
+
 static int
 test_scalar_landing(void)
 {
@@ -709,7 +716,7 @@ test_scalar_landing(void)
 		fn_pc = bb_fake_setup(8u);
 		bb_fake_buf[0x200] = 0x02u;
 		ASSERT_TRUE(bb_claim_landing(&claimed));
-		ASSERT_TRUE(bb_land_scalar(&bb_fake_ops, 4096u, fn_pc, (void *)&bb_fake_getter8, "fakePDP", 8u, 4uLL, true));
+		ASSERT_TRUE(bb_land_scalar(&bb_fake_ops, 4096u, fn_pc, (void *)&bb_fake_getter8, "fakePDP", 8u, 4uLL, true, false));
 		ASSERT_TRUE(bb_fake_orig_calls == 0u && bb_fake_value() == 4uLL && bb_fake_buf[0x200] == 0x03u);
 		/* second trigger does not claim again */
 		ASSERT_TRUE(!bb_claim_landing(&claimed));
@@ -722,12 +729,12 @@ test_scalar_landing(void)
 		memcpy(bb_fake_buf + 0x208, &ten, sizeof(ten));
 		ASSERT_TRUE(bb_claim_landing(&claimed));
 		bb_fake_protect_fail_on = 1;
-		ASSERT_TRUE(!bb_land_scalar(&bb_fake_ops, 4096u, fn_pc, (void *)&bb_fake_getter8, "fakePDP", 8u, 4uLL, true));
+		ASSERT_TRUE(!bb_land_scalar(&bb_fake_ops, 4096u, fn_pc, (void *)&bb_fake_getter8, "fakePDP", 8u, 4uLL, true, false));
 		ASSERT_TRUE(bb_fake_orig_calls == 0u && bb_fake_value() == 10uLL && bb_fake_buf[0x200] == 0x02u);
 		/* insn read failure at decode: original never called */
 		fn_pc = bb_fake_setup(8u);
 		bb_fake_read_fail = 1;
-		ASSERT_TRUE(!bb_land_scalar(&bb_fake_ops, 4096u, fn_pc, (void *)&bb_fake_getter8, "fakePDP", 8u, 4uLL, true));
+		ASSERT_TRUE(!bb_land_scalar(&bb_fake_ops, 4096u, fn_pc, (void *)&bb_fake_getter8, "fakePDP", 8u, 4uLL, true, false));
 		ASSERT_TRUE(bb_fake_orig_calls == 0u && bb_fake_protect_calls == 0);
 	}
 	if (bb_land_wanted(ANNIBALE_BB_LAND_MASK, false)) {
@@ -736,30 +743,30 @@ test_scalar_landing(void)
 		/* packet filtering call-first: original called once, value lands 0, guard byte untouched */
 		fn_pc = bb_fake_setup(4u);
 		ASSERT_TRUE(bb_claim_landing(&claimed));
-		ASSERT_TRUE(bb_land_scalar(&bb_fake_ops, 4096u, fn_pc, (void *)&bb_fake_getter4, "fakePKT", 4u, 0uLL, false));
+		ASSERT_TRUE(bb_land_scalar(&bb_fake_ops, 4096u, fn_pc, (void *)&bb_fake_getter4, "fakePKT", 4u, 0uLL, false, false));
 		ASSERT_TRUE(bb_fake_orig_calls == 1u && (uint32_t)bb_fake_value() == 0u && bb_fake_buf[0x200] == 0x01u);
 		/* protect failure on the call-first path: value and guard untouched, test process alive */
 		claimed = 0;
 		fn_pc = bb_fake_setup(4u);
 		ASSERT_TRUE(bb_claim_landing(&claimed));
 		bb_fake_protect_fail_on = 1;
-		ASSERT_TRUE(!bb_land_scalar(&bb_fake_ops, 4096u, fn_pc, (void *)&bb_fake_getter4, "fakePKT", 4u, 0uLL, false));
+		ASSERT_TRUE(!bb_land_scalar(&bb_fake_ops, 4096u, fn_pc, (void *)&bb_fake_getter4, "fakePKT", 4u, 0uLL, false, false));
 		ASSERT_TRUE(bb_fake_orig_calls == 1u && bb_fake_value() == 10uLL && bb_fake_buf[0x200] == 0x01u);
 		/* write failure on the call-first path: same survival shape */
 		claimed = 0;
 		fn_pc = bb_fake_setup(4u);
 		ASSERT_TRUE(bb_claim_landing(&claimed));
 		bb_fake_write_fail = 1;
-		ASSERT_TRUE(!bb_land_scalar(&bb_fake_ops, 4096u, fn_pc, (void *)&bb_fake_getter4, "fakePKT", 4u, 0uLL, false));
+		ASSERT_TRUE(!bb_land_scalar(&bb_fake_ops, 4096u, fn_pc, (void *)&bb_fake_getter4, "fakePKT", 4u, 0uLL, false, false));
 		ASSERT_TRUE(bb_fake_orig_calls == 1u && bb_fake_value() == 10uLL && bb_fake_buf[0x200] == 0x01u);
 		/* corrupted prologue: decode refusal before any call or protect */
 		fn_pc = bb_fake_setup(4u);
 		bb_fake_buf[0x104] ^= 1u;
-		ASSERT_TRUE(!bb_land_scalar(&bb_fake_ops, 4096u, fn_pc, (void *)&bb_fake_getter4, "fakePKT", 4u, 0uLL, false));
+		ASSERT_TRUE(!bb_land_scalar(&bb_fake_ops, 4096u, fn_pc, (void *)&bb_fake_getter4, "fakePKT", 4u, 0uLL, false, false));
 		ASSERT_TRUE(bb_fake_orig_calls == 0u && bb_fake_protect_calls == 0);
 		/* width mismatch: refused at decode */
 		fn_pc = bb_fake_setup(8u);
-		ASSERT_TRUE(!bb_land_scalar(&bb_fake_ops, 4096u, fn_pc, (void *)&bb_fake_getter8, "fakePKT", 4u, 0uLL, false));
+		ASSERT_TRUE(!bb_land_scalar(&bb_fake_ops, 4096u, fn_pc, (void *)&bb_fake_getter8, "fakePKT", 4u, 0uLL, false, false));
 		ASSERT_TRUE(bb_fake_orig_calls == 0u && bb_fake_protect_calls == 0);
 	}
 	if (!bb_land_wanted(ANNIBALE_BB_LAND_MASK, false) && !bb_land_wanted(ANNIBALE_BB_LAND_MASK, true)) {
@@ -773,6 +780,29 @@ test_scalar_landing(void)
 static int
 test_land_mask(void)
 {
+	for (unsigned i = 0; i < 4; ++i) {
+		const struct bb_bool_spec *b = &bb_bools[i];
+		ASSERT_TRUE(b->bit == (4u << i) && b->desired == (i == 3) && b->leaf == (i >= 2));
+		uint64_t pc = bb_fake_setup(1);
+		void *sym = (void *)&bb_fake_getter1;
+		if (b->leaf) {
+			uint32_t code[7];
+			memcpy(code, bb_fake_buf + 0x110, sizeof(code));
+			code[3] = 0x36000088u;
+			code[6] = 0xd65f03c0u;
+			memcpy(bb_fake_buf + 0x100, code, sizeof(code));
+		}
+		bb_fake_buf[0x208] = !b->desired;
+		bb_fake_buf[0x209] = 0xaa;
+		ASSERT_TRUE(!bb_land_scalar(&bb_fake_ops, 4096, pc, NULL, b->label, 1, b->desired, false, b->leaf));
+		ASSERT_TRUE(!bb_land_scalar(&bb_fake_ops, 4096, pc, sym, b->label, 4, b->desired, false, b->leaf));
+		ASSERT_TRUE(!bb_land_scalar(&bb_fake_ops, 4096, pc, sym, b->label, 1, b->desired, false, !b->leaf));
+		ASSERT_TRUE(bb_fake_orig_calls == 0 && bb_fake_protect_calls == 0);
+		ASSERT_TRUE(bb_land_scalar(&bb_fake_ops, 4096, pc, sym, b->label, 1, b->desired, false, b->leaf));
+		ASSERT_TRUE(bb_fake_orig_calls == 1 && bb_fake_buf[0x208] == b->desired && bb_fake_buf[0x209] == 0xaa);
+		ASSERT_TRUE(bb_land_scalar(&bb_fake_ops, 4096, pc, sym, b->label, 1, !b->desired, true, b->leaf));
+		ASSERT_TRUE(bb_fake_orig_calls == 1 && bb_fake_buf[0x208] == !b->desired);
+	}
 	ASSERT_TRUE(!bb_land_wanted(0, false) && !bb_land_wanted(0, true));
 	ASSERT_TRUE(bb_land_wanted(1, false) && !bb_land_wanted(1, true));
 	ASSERT_TRUE(!bb_land_wanted(2, false) && bb_land_wanted(2, true));

@@ -94,8 +94,8 @@ fi
 
 BB_LAND_MASK=${BB_LAND_MASK:-0}
 case "$BB_LAND_MASK" in
-0|1|2|3) ;;
-*) echo "build.sh: BB_LAND_MASK must be 0 (none), 1 (pkt only), 2 (PDP only) or 3 (both)" >&2; exit 1 ;;
+[0-9]|[1-9][0-9]|1[01][0-9]|12[0-7]) ;;
+*) echo "build.sh: BB_LAND_MASK must be decimal 0..127" >&2; exit 1 ;;
 esac
 
 SILEO_BIN="chmod cp mkdir mv rm"
@@ -174,7 +174,7 @@ fi
 # link allows dynamic lookup; CommCenter loads both dylibs itself.
 # BB_NO_INTERPOSE=1 builds the isolation variant: hook bodies stay compiled but the __interpose
 # section is left empty (dyld-load crash bisection; scalar overrides and RTP guard unaffected).
-# BB_LAND_MASK (validated above) selects which scalar landings compile in: 0 none (default), 1 pkt only, 2 PDP only, 3 both.
+# BB_LAND_MASK bits 0..6: filtering=0, PDP=4, dual-SIM NR SA=0, emergency QMI extensions=0, panic on reset=0, block resets=1, vinyl slots=0. Default off.
 BB_NO_INTERPOSE_FLAGS=""
 [ "${BB_NO_INTERPOSE-0}" = 1 ] && BB_NO_INTERPOSE_FLAGS="-DANNIBALE_BB_NO_INTERPOSE"
 $DYN -c -fno-exceptions -fno-rtti -Wall -Wextra $BB_NO_INTERPOSE_FLAGS -DANNIBALE_BB_LAND_MASK=$BB_LAND_MASK -o obj/inject_bb_cxx.o src/inject/inject_bb_cxx.cpp || exit 1

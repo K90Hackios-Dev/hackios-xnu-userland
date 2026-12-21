@@ -360,7 +360,41 @@ static bool bb_claim_landing(int *claimed)
 	return __atomic_exchange_n(claimed, 1, __ATOMIC_ACQ_REL) == 0;
 }
 
-/* BB_LAND_MASK bit0 lands getPacketFilteringVersion, bit1 lands supportedPDPContextCount */
+#if ANNIBALE_BB_LAND_MASK < 0 || ANNIBALE_BB_LAND_MASK > 127
+#error invalid ANNIBALE_BB_LAND_MASK
+#endif
+static const struct bb_bool_spec {
+	unsigned bit;
+	const char *symbol, *label;
+	uint8_t desired;
+	bool leaf;
+} bb_bools[] = {
+	{4, "_ZN12capabilities2ct45supportsSimultaneousNRStandaloneInDualSIMModeEv", "supportsSimultaneousNRStandaloneInDualSIMMode", 0, false},
+	{8, "_ZN12capabilities2ct30supportsEmergencyQMIExtensionsEv", "supportsEmergencyQMIExtensions", 0, false},
+	{16, "_ZN12capabilities3abs26shouldPanicOnBasebandResetEv", "shouldPanicOnBasebandReset", 0, true},
+	{32, "_ZN12capabilities3abs17shouldBlockResetsEv", "shouldBlockResets", 1, true},
+};
+
+/* ABS leaf getters: ADRP/ADD/LDAPRB/TBZ, ADRP/LDRB/RET. */
+static bool bb_decode_leaf(uint64_t pc, const uint32_t *p, struct bb_scalar_cache *out)
+{
+	uint64_t g, v;
+	if (!pc || (pc & 3u) || pc > UINT64_MAX - 28u ||
+	    !bb_decode_adrp_reg(pc, p[0], 8, &g) || (p[1] & 0xffc003ffu) != 0x91000108u ||
+	    p[2] != 0x38bfc108u || (p[3] & 0xfffc001fu) != 0x36000008u ||
+	    ((p[3] >> 5) & 0x1fffu) < 4 || !bb_decode_adrp_reg(pc + 16, p[4], 8, &v) ||
+	    (p[5] & 0xffc003ffu) != 0x39400100u || p[6] != 0xd65f03c0u)
+		return false;
+	g += (p[1] >> 10) & 4095u;
+	v += (p[5] >> 10) & 4095u;
+	if (!g || !v || g == v || (g > v ? g - v : v - g) > BB_CAP_MAX_SPAN)
+		return false;
+	out->guard_addr = g;
+	out->value_addr = v;
+	out->value_width = 1;
+	return true;
+}
+
 static bool bb_land_wanted(int mask, bool is_pdp)
 {
 	return is_pdp ? (mask & 2) != 0 : (mask & 1) != 0;
@@ -372,7 +406,7 @@ static bool bb_land_wanted(int mask, bool is_pdp)
  * slot through the ops primitives and verify by reading back. The guard byte is never written.
  */
 static bool
-bb_land_scalar(const struct bb_mem_ops *ops, bb_size_t page_size, uint64_t fn_pc, void *sym, const char *label, uint8_t width, uint64_t desired, bool direct_write)
+bb_land_scalar(const struct bb_mem_ops *ops, bb_size_t page_size, uint64_t fn_pc, void *sym, const char *label, uint8_t width, uint64_t desired, bool direct_write, bool leaf)
 {
 	uint64_t want = width == 1u ? (desired != 0uLL ? 1uLL : 0uLL) : width == 4u ? (desired & 0xFFFFFFFFuLL) : desired;
 	uint32_t insns[BB_FRAMED_INSNS];
@@ -384,12 +418,13 @@ bb_land_scalar(const struct bb_mem_ops *ops, bb_size_t page_size, uint64_t fn_pc
 		bb_say("annibale: bb: %s landing bad arguments (skipped)\n", label);
 		return false;
 	}
-	kr = ops->read_overwrite((bb_address_t)fn_pc, insns, sizeof(insns), &copied);
-	if (kr != KERN_SUCCESS || copied != sizeof(insns)) {
+	const bb_size_t size = leaf ? 7 * sizeof(*insns) : sizeof(insns);
+	kr = ops->read_overwrite((bb_address_t)fn_pc, insns, size, &copied);
+	if (kr != KERN_SUCCESS || copied != size) {
 		bb_say("annibale: bb: %s insn read failed kr=%d copied=%llu (skipped)\n", label, (int)kr, (unsigned long long)copied);
 		return false;
 	}
-	if (!bb_decode_framed_scalar(fn_pc, insns, &cache) || cache.value_width != width) {
+	if (!(leaf ? bb_decode_leaf(fn_pc, insns, &cache) : bb_decode_framed_scalar(fn_pc, insns, &cache)) || cache.value_width != width) {
 		bb_say("annibale: bb: %s prologue mismatch at 0x%llx (skipped)\n", label, (unsigned long long)fn_pc);
 		return false;
 	}
@@ -434,7 +469,7 @@ bb_land_scalar(const struct bb_mem_ops *ops, bb_size_t page_size, uint64_t fn_pc
 		bb_say("annibale: bb: %s protect page=0x%llx kr=%d\n", label, (unsigned long long)pages[i], (int)kr);
 		if (kr != KERN_SUCCESS) {
 			for (int j = 0; j < protected_count; j++) {
-				bb_kern_return_t rkr = ops->protect(pages[j], page_size, VM_PROT_READ);
+				bb_kern_return_t rkr = ops->protect(pages[j], page_size, VM_PROT_READ | VM_PROT_WRITE);
 				bb_say("annibale: bb: %s restore page=0x%llx kr=%d\n", label, (unsigned long long)pages[j], (int)rkr);
 			}
 			bb_say("annibale: bb: %s protect failed, write skipped\n", label);
@@ -450,7 +485,7 @@ bb_land_scalar(const struct bb_mem_ops *ops, bb_size_t page_size, uint64_t fn_pc
 		bb_say("annibale: bb: %s guard write addr=0x%llx kr=%d\n", label, (unsigned long long)cache.guard_addr, (int)kr);
 	}
 	for (int i = 0; i < protected_count; i++) {
-		bb_kern_return_t rkr = ops->protect(pages[i], page_size, VM_PROT_READ);
+		bb_kern_return_t rkr = ops->protect(pages[i], page_size, VM_PROT_READ | VM_PROT_WRITE);
 		bb_say("annibale: bb: %s restore page=0x%llx kr=%d\n", label, (unsigned long long)pages[i], (int)rkr);
 	}
 	if (kr != KERN_SUCCESS) {
@@ -898,14 +933,14 @@ static int bb_scalar_armed;
 static int bb_scalar_landing_claimed;
 
 __attribute__((used)) static void
-bb_land_one(const char *sym_name, const char *label, uint8_t width, uint64_t desired, bool direct_write)
+bb_land_one(const char *sym_name, const char *label, uint8_t width, uint64_t desired, bool direct_write, bool leaf)
 {
 	bb_say("annibale: bb: %s landing begin sym=%s\n", label, sym_name);
 	void *sym = dlsym(RTLD_DEFAULT, sym_name);
 	if (sym == NULL) { bb_say("annibale: bb: %s dlsym returned NULL (landing failed)\n", label); return; }
 	uintptr_t pc = (uintptr_t)ptrauth_strip(sym, ptrauth_key_function_pointer);
 	bb_say("annibale: bb: %s dlsym=%p pc=0x%lx\n", label, sym, (unsigned long)pc);
-	if (!bb_land_scalar(&bb_real_ops, (bb_size_t)vm_page_size, (uint64_t)pc, sym, label, width, desired, direct_write))
+	if (!bb_land_scalar(&bb_real_ops, (bb_size_t)vm_page_size, (uint64_t)pc, sym, label, width, desired, direct_write, leaf))
 		bb_say("annibale: bb: %s landing failed (see lines above)\n", label);
 }
 
@@ -916,11 +951,19 @@ bb_try_land_scalars(void)
 		return;
 	bb_say("annibale: bb: scalar landing triggered mask=%d pkt=%d pdp=%d\n", ANNIBALE_BB_LAND_MASK, bb_land_wanted(ANNIBALE_BB_LAND_MASK, false) ? 1 : 0, bb_land_wanted(ANNIBALE_BB_LAND_MASK, true) ? 1 : 0);
 #if (ANNIBALE_BB_LAND_MASK & 1)
-	bb_land_one("_ZN12capabilities5radio25getPacketFilteringVersionEv", "getPacketFilteringVersion", 4u, 0uLL, false);
+	bb_land_one("_ZN12capabilities5radio25getPacketFilteringVersionEv", "getPacketFilteringVersion", 4u, 0uLL, false, false);
 #endif
 #if (ANNIBALE_BB_LAND_MASK & 2)
-	bb_land_one("_ZN12capabilities2ct24supportedPDPContextCountEv", "supportedPDPContextCount", 8u, 4uLL, true);
+	bb_land_one("_ZN12capabilities2ct24supportedPDPContextCountEv", "supportedPDPContextCount", 8u, 4uLL, true, false);
 #endif
+#if (ANNIBALE_BB_LAND_MASK & 64)
+	bb_land_one("_ZN12capabilities2ct23supportedVinylSlotCountEv", "supportedVinylSlotCount", 8u, 0uLL, true, false);
+#endif
+	for (size_t i = 0; i < sizeof(bb_bools)/sizeof(bb_bools[0]); ++i) {
+		const struct bb_bool_spec *b = &bb_bools[i];
+		if (ANNIBALE_BB_LAND_MASK & b->bit)
+			bb_land_one(b->symbol, b->label, 1, b->desired, true, b->leaf);
+	}
 	bb_say("annibale: bb: scalar landing finished\n");
 }
 

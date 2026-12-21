@@ -29,6 +29,9 @@
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <pthread.h>
+#include <unistd.h>
 
 #define IOS_CUTOUT_GAP 8.0
 #define CUTOUT_GAP 32.0
@@ -103,6 +106,144 @@ install(const char *class_name, IMP replacement, setup_function *original)
 	fprintf(stderr, "statusbar26: %s %s: cutout gap %.0f\n", getprogname(), class_name, CUTOUT_GAP);
 }
 
+
+/* ---- diagnostic: dump STUIStatusBarData cellular entries to /private/var/tmp/sbdata.log ---- */
+static FILE *sbdata_file;
+static int sbdata_lines;
+static IMP sbdata_orig_cellular, sbdata_orig_secondary;
+static void sbct_start(void);
+
+static void
+sbdata_dump(const char *which, id entry)
+{
+	if (sbdata_file == NULL) {
+		sbdata_file = fopen("/private/var/tmp/sbdata.log", "a");
+		if (sbdata_file == NULL) {
+			return;
+		}
+	}
+	if (entry == nil || sbdata_lines >= 400) {
+		return;
+	}
+	sbdata_lines++;
+	fprintf(sbdata_file, "%s %s class=%s desc=%s\n", getprogname(), which,
+	        [NSStringFromClass(object_getClass(entry)) UTF8String], [[entry description] UTF8String]);
+	unsigned n = 0;
+	objc_property_t *props = class_copyPropertyList(object_getClass(entry), &n);
+	for (unsigned i = 0; i < n; i++) {
+		const char *name = property_getName(props[i]);
+		id value = nil;
+		@try {
+			value = [entry valueForKey:[NSString stringWithUTF8String:name]];
+		} @catch (NSException *e) {
+			value = nil;
+		}
+		if (value != nil) {
+			fprintf(sbdata_file, "  %s=%s\n", name, [[value description] UTF8String]);
+		}
+	}
+	free(props);
+	fflush(sbdata_file);
+}
+
+static void
+sbdata_set_cellular(id self, SEL command, id entry)
+{
+	if (sbdata_orig_cellular != NULL) {
+		((void (*)(id, SEL, id))sbdata_orig_cellular)(self, command, entry);
+	}
+	sbdata_dump("primary", entry);
+}
+
+static void
+sbdata_set_secondary(id self, SEL command, id entry)
+{
+	if (sbdata_orig_secondary != NULL) {
+		((void (*)(id, SEL, id))sbdata_orig_secondary)(self, command, entry);
+	}
+	sbdata_dump("secondary", entry);
+}
+
+static void
+sbdata_install(void)
+{
+	static int done;
+	Class cls;
+	Method m, sec;
+
+	if (done) {
+		return;
+	}
+	cls = objc_getClass("STUIStatusBarData");
+	if (cls == Nil) {
+		return;
+	}
+	m = class_getInstanceMethod(cls, @selector(setCellularEntry:));
+	sec = class_getInstanceMethod(cls, @selector(setSecondaryCellularEntry:));
+	if (m != NULL && sbdata_orig_cellular == NULL) {
+		sbdata_orig_cellular = method_setImplementation(m, (IMP)sbdata_set_cellular);
+	}
+	if (sec != NULL && sbdata_orig_secondary == NULL) {
+		sbdata_orig_secondary = method_setImplementation(sec, (IMP)sbdata_set_secondary);
+	}
+	if (sbdata_orig_cellular != NULL || sbdata_orig_secondary != NULL) {
+		done = 1;
+		sbct_start();
+		fprintf(stderr, "statusbar26: %s STUIStatusBarData probe installed (cellular %d secondary %d)\n",
+		        getprogname(), sbdata_orig_cellular != NULL, sbdata_orig_secondary != NULL);
+	}
+}
+
+
+/* ---- diagnostic: poll CoreTelephony per-service signal strength from inside SpringBoard ---- */
+static void *
+sbct_poll(void *arg)
+{
+	(void)arg;
+	for (int i = 0; i < 40; i++) {
+		sleep(3);
+		@autoreleasepool {
+			Class cls = NSClassFromString(@"CTTelephonyNetworkInfo");
+			if (cls == Nil) {
+				continue;
+			}
+			id info = [[cls alloc] init];
+			id sig = nil, rat = nil;
+			FILE *f;
+			@try {
+				sig = [info valueForKey:@"serviceSignalStrength"];
+				rat = [info valueForKey:@"serviceCurrentRadioAccessTechnology"];
+			} @catch (NSException *e) {
+				(void)e;
+			}
+			f = fopen("/private/var/tmp/sbct.log", "a");
+			if (f != NULL) {
+				fprintf(f, "POLL %d sig=%s rat=%s\n", i,
+				        sig ? [[sig description] UTF8String] : "(nil)",
+				        rat ? [[rat description] UTF8String] : "(nil)");
+				fflush(f);
+				fclose(f);
+			}
+		}
+	}
+	return NULL;
+}
+
+static void
+sbct_start(void)
+{
+	static int started;
+	pthread_t th;
+
+	if (started || strcmp(getprogname(), "SpringBoard") != 0) {
+		return;
+	}
+	started = 1;
+	if (pthread_create(&th, NULL, sbct_poll, NULL) == 0) {
+		pthread_detach(th);
+	}
+}
+
 /* again whenever an image is added: SystemStatusUI may be loaded after this library */
 static void
 install_both(const struct mach_header *header, intptr_t slide)
@@ -115,6 +256,7 @@ install_both(const struct mach_header *header, intptr_t slide)
 	if (original_uikit == NULL) {
 		install("_UIStatusBarVisualProvider_DynamicSplit", (IMP)uikit_setup, &original_uikit);
 	}
+	sbdata_install();
 }
 
 __attribute__((constructor)) static void
