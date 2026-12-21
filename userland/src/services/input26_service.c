@@ -228,13 +228,15 @@ number(int value)
 
 /* Callback state remains allocated until process exit. */
 struct service {
-	CFMutableDictionaryRef properties;
+	CFDictionaryRef properties;
+	CFMutableDictionaryRef dynamic_properties;
 	dispatch_semaphore_t opened_sem;
 	uint32_t sensor_event_type;
 	uint16_t spu_usage;
 	_Atomic bool opened;
 };
 static dispatch_queue_t hid_callback_queue;
+static pthread_mutex_t service_properties_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int64_t motion_report_interval_us[2] = { -1, -1 };
 static uint64_t motion_last_dispatch_us[2];
 static _Atomic int64_t spu6_report_interval_us = -1;
@@ -297,8 +299,37 @@ motion_dispatch_due(uint32_t event_type)
 static CFTypeRef
 service_copy_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key)
 {
-    CFTypeRef value = key ? CFDictionaryGetValue(((struct service *)refcon)->properties, key) : NULL;
-    return value ? CFRetain(value) : NULL;
+    struct service *srv = refcon;
+    CFTypeRef value = NULL;
+    if (!srv || !key) {
+        return NULL;
+    }
+    pthread_mutex_lock(&service_properties_lock);
+    if (srv->dynamic_properties) {
+        value = CFDictionaryGetValue(srv->dynamic_properties, key);
+    }
+    if (!value && srv->properties) {
+        value = CFDictionaryGetValue(srv->properties, key);
+    }
+    if (value) {
+        CFRetain(value);
+    }
+    pthread_mutex_unlock(&service_properties_lock);
+    return value;
+}
+
+static void
+service_store_property(struct service *srv, CFStringRef key, CFTypeRef value)
+{
+    pthread_mutex_lock(&service_properties_lock);
+    if (!srv->dynamic_properties) {
+        srv->dynamic_properties = CFDictionaryCreateMutable(NULL, 0,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    }
+    if (srv->dynamic_properties) {
+        CFDictionarySetValue(srv->dynamic_properties, key, value);
+    }
+    pthread_mutex_unlock(&service_properties_lock);
 }
 
 /*
@@ -401,8 +432,8 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
     CFTypeRef value)
 {
     struct service *srv = (struct service *)refcon;
-    if (key && value && srv && srv->properties) {
-        CFDictionarySetValue(srv->properties, key, value);
+    if (key && value && srv) {
+        service_store_property(srv, key, value);
     }
     if (key && value && srv) {
         int index = motion_index(srv->sensor_event_type);

@@ -52,9 +52,15 @@ main(void)
 	assert(service_set_property(NULL, &svc, NULL, CFSTR("Shake"), shake));
 	assert(service_set_property(NULL, &svc, NULL, CFSTR("BatchInterval"),
 	    (CFNumberRef)CFSTR("bad-number")));
+	assert(CFDictionaryGetCount(svc.properties) == 0);
+	assert(CFDictionaryGetCount(svc.dynamic_properties) == 3);
+	CFTypeRef copied = service_copy_property(NULL, &svc, NULL, CFSTR("Shake"));
+	assert(copied == (CFTypeRef)shake);
+	CFRelease(copied);
 	assert(motion_index(HID_EVENT_TYPE_ACCEL) == 0);
 	assert(motion_index(HID_EVENT_TYPE_GYRO) == 1);
 	assert(motion_index(HID_EVENT_TYPE_ALS) == -1);
+	CFRelease(svc.dynamic_properties);
 	CFRelease(svc.properties);
 
 	struct service motion_service = { .sensor_event_type = HID_EVENT_TYPE_ACCEL };
