@@ -1,0 +1,328 @@
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -140,6 +140,9 @@
+                        const char *name);
+    VkResult (*bo_init_dmabuf)(struct tu_device *dev, struct tu_bo **out_bo,
+                               uint64_t size, enum tu_bo_alloc_flags flags, int prime_fd);
++   /* Optional (VK_EXT_external_memory_host): a BO over the caller's own pages at pointer. */
++   VkResult (*bo_init_host)(struct tu_device *dev, struct tu_bo **out_bo,
++                            void *pointer, uint64_t size);
+    int (*bo_export_dmabuf)(struct tu_device *dev, struct tu_bo *bo);
+    VkResult (*bo_alloc_lazy)(struct tu_device *dev, struct tu_bo *bo);
+    VkResult (*bo_map)(struct tu_device *dev, struct tu_bo *bo, void *placed_addr);
+@@ -218,6 +221,9 @@
+                   enum tu_bo_alloc_flags flags,
+                   int fd);
+ 
++VkResult
++tu_bo_init_host(struct tu_device *dev, struct tu_bo **bo, void *pointer, uint64_t size);
++
+ int
+ tu_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo);
+ 
+--- a/src/freedreno/vulkan/tu_knl.cc
++++ b/src/freedreno/vulkan/tu_knl.cc
+@@ -18,6 +18,10 @@
+ 
+ #include <sys/mman.h>
+ 
++#ifdef __APPLE__
++#include <xf86drm.h>
++#endif
++
+ #include "util/cache_ops.h"
+ #include "util/libdrm.h"
+ #include "vk_debug_utils.h"
+@@ -86,6 +90,19 @@
+ }
+ 
+ VkResult
++tu_bo_init_host(struct tu_device *dev, struct tu_bo **bo, void *pointer, uint64_t size)
++{
++   if (!dev->instance->knl->bo_init_host)
++      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   VkResult result = dev->instance->knl->bo_init_host(dev, bo, pointer, size);
++   if (result != VK_SUCCESS)
++      return result;
++   if (!(*bo)->unique_id)
++      (*bo)->unique_id = (*bo)->gem_handle;
++   return VK_SUCCESS;
++}
++
++VkResult
+ tu_bo_init_dmabuf(struct tu_device *dev,
+                   struct tu_bo **bo,
+                   uint64_t size,
+@@ -151,6 +168,18 @@
+ 
+    TU_RMV(bo_unmap, dev, bo);
+ 
++#ifdef __APPLE__
++   /* An IOKit mapping must be torn down through the connection, not munmap(); leaving
++    * the connection's mapping behind makes the next IOConnectMapMemory64 reuse a stale
++    * VA for a reused handle (the v6 tu_CreateDevice crash chain). */
++   annibale_drm_unmap(dev->fd, bo->gem_handle, bo->map);
++   if (reserve) {
++      if (mmap(bo->map, bo->size, PROT_NONE,
++               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
++         return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
++                          "Failed to replace mapping with reserved memory");
++   }
++#else
+    if (reserve) {
+       void *map = mmap(bo->map, bo->size, PROT_NONE,
+                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+@@ -160,6 +189,7 @@
+    } else {
+       munmap(bo->map, bo->size);
+    }
++#endif
+ 
+    bo->map = NULL;
+ 
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -139,6 +139,8 @@
+    uint64_t va_size;
+ 
+    bool has_cached_coherent_memory;
++   /* The kernel pins host pages as BOs (VK_EXT_external_memory_host). */
++   bool has_host_import;
+    bool has_cached_non_coherent_memory;
+    /* Index for device local, host-coherent, host-cached memory.
+     * Only set to positive index when overwriting device-local, uncached memory
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -327,6 +327,7 @@
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
+       .EXT_external_memory_dma_buf = true,
++      .EXT_external_memory_host = device->has_host_import,
+       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
+       .EXT_fragment_density_map = true,
+       .EXT_fragment_density_map_offset = true,
+@@ -1175,6 +1176,7 @@
+          : pdevice->info->props.max_storage_buffer_range_bytes;
+    props->maxPushConstantsSize = MAX_PUSH_CONSTANTS_SIZE;
+    props->maxMemoryAllocationCount = UINT32_MAX;
++   props->minImportedHostPointerAlignment = 4096;
+    props->maxSamplerAllocationCount = 64 * 1024;
+    props->bufferImageGranularity = 64;          /* A cache line */
+    props->sparseAddressSpaceSize = pdevice->va_size;
+@@ -3499,6 +3501,17 @@
+    return tu_GetInstanceProcAddr(instance, pName);
+ }
+ 
++#ifdef __APPLE__
++/* iPadOS has no Khronos loader: AdrenoMetal opens this library by path and looks up
++ * vkGetInstanceProcAddr directly. */
++PUBLIC
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
++vkGetInstanceProcAddr(VkInstance instance, const char *pName)
++{
++   return tu_GetInstanceProcAddr(instance, pName);
++}
++#endif
++
+ static VkResult
+ tu_add_to_heap(struct tu_device *dev, struct tu_bo *bo)
+ {
+@@ -3697,8 +3710,18 @@
+ 
+    const VkImportMemoryFdInfoKHR *fd_info =
+       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
++   const VkImportMemoryHostPointerInfoEXT *host_info =
++      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+ 
+-   if (fd_info && fd_info->handleType) {
++   if (host_info && host_info->handleType) {
++      if (host_info->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++          (((uintptr_t) host_info->pHostPointer | pAllocateInfo->allocationSize) & 4095)) {
++         result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      } else {
++         result = tu_bo_init_host(device, &mem->bo, host_info->pHostPointer,
++                                  pAllocateInfo->allocationSize);
++      }
++   } else if (fd_info && fd_info->handleType) {
+       assert(fd_info->handleType ==
+                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+              fd_info->handleType ==
+@@ -3822,6 +3845,20 @@
+    return VK_SUCCESS;
+ }
+ 
++VKAPI_ATTR VkResult VKAPI_CALL
++tu_GetMemoryHostPointerPropertiesEXT(VkDevice _device,
++                                     VkExternalMemoryHandleTypeFlagBits handleType,
++                                     const void *pHostPointer,
++                                     VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
++{
++   VK_FROM_HANDLE(tu_device, device, _device);
++   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++       !device->physical_device->has_host_import || ((uintptr_t) pHostPointer & 4095))
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   pMemoryHostPointerProperties->memoryTypeBits = 1u;
++   return VK_SUCCESS;
++}
++
+ VkResult
+ tu_allocate_lazy_memory(struct tu_device *dev,
+                         struct tu_device_memory *mem)
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -1174,8 +1174,13 @@
+       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
+          VkMemoryDedicatedRequirements *req =
+             (VkMemoryDedicatedRequirements *) ext;
++         /* Host pointer imports carry no per-image metadata, so an image over one
++          * may be bound at any offset of a shared import. */
++         const VkExternalMemoryHandleTypeFlags host_types =
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT |
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT;
+          req->requiresDedicatedAllocation =
+-            image->vk.external_handle_types != 0;
++            (image->vk.external_handle_types & ~host_types) != 0;
+          req->prefersDedicatedAllocation = req->requiresDedicatedAllocation;
+          break;
+       }
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -1030,6 +1030,54 @@
+    return result;
+ }
+ 
++#ifdef __APPLE__
++static VkResult
++msm_bo_init_host(struct tu_device *dev, struct tu_bo **out_bo, void *pointer, uint64_t size)
++{
++   if (pointer == NULL || size == 0 || (((uintptr_t)pointer | size) & 4095))
++      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   u_rwlock_wrlock(&dev->dma_bo_lock);
++   uint32_t gem_handle = 0, surface = 0;
++   if (annibale_drm_import_host(dev->fd, (uint64_t)(uintptr_t)pointer, size, 0,
++                                &gem_handle, &surface) != 0) {
++      u_rwlock_wrunlock(&dev->dma_bo_lock);
++      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   }
++
++   struct tu_bo *bo = tu_device_lookup_bo(dev, gem_handle);
++   if (bo != NULL && bo->gem_handle == gem_handle && p_atomic_read(&bo->refcnt) > 0) {
++      p_atomic_inc(&bo->refcnt);
++      u_rwlock_wrunlock(&dev->dma_bo_lock);
++      *out_bo = bo;
++      return VK_SUCCESS;
++   }
++
++   VkResult result = tu_bo_init(dev, NULL, bo, gem_handle, size, 0,
++                                TU_BO_ALLOC_NO_FLAGS,
++                                surface ? "surface import" : "host import");
++   if (result != VK_SUCCESS) {
++      memset(bo, 0, sizeof(*bo));
++      u_rwlock_wrunlock(&dev->dma_bo_lock);
++      return result;
++   }
++   bo->map = pointer;
++   bo->never_unmap = true;
++   *out_bo = bo;
++   u_rwlock_wrunlock(&dev->dma_bo_lock);
++   return VK_SUCCESS;
++}
++#else
++static VkResult
++msm_bo_init_host(struct tu_device *dev, struct tu_bo **out_bo, void *pointer, uint64_t size)
++{
++   (void)out_bo;
++   (void)pointer;
++   (void)size;
++   return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
++}
++#endif
++
+ static VkResult
+ msm_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+ {
+@@ -1147,7 +1195,12 @@
+ 
+    if (bo->map) {
+       TU_RMV(bo_unmap, dev, bo);
++#ifdef __APPLE__
++      if (!bo->never_unmap)
++         annibale_drm_unmap(dev->fd, bo->gem_handle, bo->map);
++#else
+       munmap(bo->map, bo->size);
++#endif
+    }
+ 
+    TU_RMV(bo_destroy, dev, bo);
+@@ -1246,6 +1299,8 @@
+    int ret;
+    struct tu_msm_queue_submit *submit =
+       (struct tu_msm_queue_submit *)_submit;
++   struct drm_msm_gem_submit_bo *submit_bos = NULL;
++   unsigned submit_nr_bos = 0;
+ 
+    struct drm_msm_syncobj *in_syncobjs, *out_syncobjs;
+    uint64_t gpu_offset = 0;
+@@ -1512,11 +1567,28 @@
+          }
+       }
+ 
++      submit_bos = queue->device->submit_bo_list;
++      submit_nr_bos = queue->device->submit_bo_count;
++#ifdef __APPLE__
++      if (entry_count) {
++         unsigned max_bos = queue->device->submit_bo_count + 1024;
++         struct drm_msm_gem_submit_bo *copy = (struct drm_msm_gem_submit_bo *) vk_alloc(
++            &queue->device->vk.alloc, max_bos * sizeof(*copy), 8,
++            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++         if (copy != NULL) {
++            memcpy(copy, queue->device->submit_bo_list,
++                   queue->device->submit_bo_count * sizeof(*copy));
++            submit_nr_bos = annibale_drm_extra_bos(copy, queue->device->submit_bo_count, max_bos);
++            submit_bos = copy;
++         }
++      }
++#endif
++
+       struct drm_msm_gem_submit req = {
+          .flags = flags,
+-         .nr_bos = entry_count ? queue->device->submit_bo_count : 0,
++         .nr_bos = entry_count ? submit_nr_bos : 0,
+          .nr_cmds = entry_count,
+-         .bos = (uint64_t)(uintptr_t) queue->device->submit_bo_list,
++         .bos = (uint64_t)(uintptr_t) submit_bos,
+          .cmds = (uint64_t)(uintptr_t)submit->commands.data,
+          .fence_fd = queue->device->vm_bind_fence_fd,
+          .queueid = queue->msm_queue_id,
+@@ -1533,6 +1605,11 @@
+                                  DRM_MSM_GEM_SUBMIT,
+                                  &req, sizeof(req));
+       }
++#ifdef __APPLE__
++      if (submit_bos != NULL && submit_bos != queue->device->submit_bo_list)
++         vk_free(&queue->device->vk.alloc, submit_bos);
++#endif
++      submit_bos = NULL;
+ 
+       if (has_vm_bind)
+          u_rwlock_rdunlock(&queue->device->vm_bind_fence_lock);
+@@ -1580,6 +1657,7 @@
+       .submitqueue_close = msm_submitqueue_close,
+       .bo_init = msm_bo_init,
+       .bo_init_dmabuf = msm_bo_init_dmabuf,
++      .bo_init_host = msm_bo_init_host,
+       .bo_export_dmabuf = tu_drm_export_dmabuf,
+       .bo_map = msm_bo_map,
+       .bo_allow_dump = msm_bo_allow_dump,
+@@ -1674,6 +1752,10 @@
+    device->has_cached_coherent_memory =
+       (device->msm_minor_version >= 8) &&
+       tu_drm_is_memory_type_supported(fd, MSM_BO_CACHED_COHERENT);
++#ifdef __APPLE__
++   /* AnnibaleGPU's selector 0x7c pins the caller's pages once gpu_coherent is not required. */
++   device->has_host_import = true;
++#endif
+ 
+    tu_drm_set_debuginfo(fd);
+ 

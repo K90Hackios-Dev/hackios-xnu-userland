@@ -1,0 +1,78 @@
+diff --git a/src/vulkan/runtime/vk_sync.c b/src/vulkan/runtime/vk_sync.c
+--- a/src/vulkan/runtime/vk_sync.c
++++ b/src/vulkan/runtime/vk_sync.c
+@@ -410,21 +410,66 @@
+       return waits[0].sync->type->wait_many(device, wait_count, waits,
+                                             wait_flags, abs_timeout_ns);
+    } else if (wait_flags & VK_SYNC_WAIT_ANY) {
+-      /* If we have multiple syncs and they don't support wait_any or they're
+-       * not all the same type, there's nothing better we can do than spin.
++      /* Multiple syncs without native wait_any (e.g. software timeline
++       * semaphores): poll auxiliary syncs non-blocking, then sleep inside
++       * waits[0] for bounded slices instead of busy-spinning in userspace.
+        */
+-      do {
+-         for (uint32_t i = 0; i < wait_count; i++) {
++      const enum vk_sync_wait_flags single_flags = wait_flags & ~VK_SYNC_WAIT_ANY;
++      uint32_t attempt = 0u;
++      for (;;) {
++         for (uint32_t i = 1; i < wait_count; i++) {
+             VkResult result = __vk_sync_wait(device, waits[i].sync,
+                                              waits[i].wait_value,
+-                                             wait_flags & ~VK_SYNC_WAIT_ANY,
++                                             single_flags,
+                                              0 /* abs_timeout_ns */);
+             if (result != VK_TIMEOUT)
+                return result;
+          }
+-      } while (os_time_get_nano() < abs_timeout_ns);
+-
+-      return VK_TIMEOUT;
++         uint64_t now = (uint64_t)os_time_get_nano();
++         if (abs_timeout_ns == 0 || now >= abs_timeout_ns) {
++            return __vk_sync_wait(device, waits[0].sync,
++                                  waits[0].wait_value,
++                                  single_flags,
++                                  0 /* abs_timeout_ns */);
++         }
++         uint64_t slice_ns = (attempt < 4u ? 1050u :
++                              attempt < 16u ? 2050u : 4050u) * 1000ull;
++         if (attempt < 32u)
++            attempt++;
++         uint64_t slice_deadline =
++            (abs_timeout_ns != UINT64_MAX && abs_timeout_ns - now <= slice_ns)
++               ? abs_timeout_ns : now + slice_ns;
++         VkResult result = __vk_sync_wait(device, waits[0].sync,
++                                          waits[0].wait_value,
++                                          single_flags,
++                                          slice_deadline);
++         if (result != VK_TIMEOUT)
++            return result;
++         uint64_t after = (uint64_t)os_time_get_nano();
++         if (abs_timeout_ns != UINT64_MAX && after >= abs_timeout_ns) {
++            for (uint32_t i = 1; i < wait_count; i++) {
++               VkResult r2 = __vk_sync_wait(device, waits[i].sync,
++                                            waits[i].wait_value,
++                                            single_flags,
++                                            0 /* abs_timeout_ns */);
++               if (r2 != VK_TIMEOUT)
++                  return r2;
++            }
++            return VK_TIMEOUT;
++         }
++         /* Anti-spin guard if waits[0]'s backend ignored slice_deadline. */
++         if (after <= now || (after - now) < 25000ull) {
++            uint64_t guard_us = 100u;
++            if (abs_timeout_ns != UINT64_MAX) {
++               uint64_t rem_us = (abs_timeout_ns - after) / 1000ull;
++               if (rem_us == 0u)
++                  return VK_TIMEOUT;
++               if (guard_us > rem_us)
++                  guard_us = rem_us;
++            }
++            os_time_sleep((int64_t)guard_us);
++         }
++      }
+    } else {
+       for (uint32_t i = 0; i < wait_count; i++) {
+          VkResult result = __vk_sync_wait(device, waits[i].sync,

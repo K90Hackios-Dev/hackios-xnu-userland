@@ -63,6 +63,9 @@
 35. `0035-ir3-skip-unassigned-outputs.patch`：分箱着色器移除普通插值输出后，空槽的 `slot` 与 `VARYING_SLOT_POS` 同为 0。`ir3_find_output()` 跳过既无寄存器又无 `alias.rt` 分量的空槽。宿主测试覆盖位置排在纹理坐标之前和之后的两种布局，以及四个颜色分量都通过 `alias.rt` 输出的片元着色器。
 36. `0036-window-space-position.patch`：G40 的 OpenGL window-space blit 支持。TGSI 对 window-space 顶点着色器下发属性，freedreno 声明 a6xx+ 支持该能力，并在生成 rasterizer state 时把 NIR 的 window-space 标记传入；命中时关闭裁剪，使顶点坐标按帧缓冲像素坐标使用。
 37. `0037-ir3-uclz.patch`：ir3 后端支持 `nir_op_uclz`。AIR 前端把 Metal/AIR 的 `clz` intrinsic 直接译为 `nir_uclz()`；后端先用 `CLZ_B` 取前导零位数，再以原输入是否非零选择该结果或立即数 32，满足 NIR 在输入 0 时返回位宽的定义。宿主回归见 `tools/mesa/tests/test-ir3-uclz.py`。
+38. `0038-nx789j-turnip-host-transport.patch`：按 NX789J 的 Turnip 传输契约补齐 K90 现有 msm/annibale-drm 路线（不迁入 NX 的 darwin KNL）：`tu_knl.h`/`tu_knl.cc` 增加 `bo_init_host`，`tu_device.cc` 暴露 `VK_EXT_external_memory_host` 并通过 `VkImportMemoryHostPointerInfoEXT` 导入宿主页，`tu_knl_drm_msm.cc` 的 `msm_bo_init_host` 调用 `annibale_drm_import_host()`（优先按 `tu_darwin_note_surface` 命中走 `0x7e`，否则走 `0x7c`）；提交前 `annibale_drm_extra_bos()` 只对当前 submit 已有的 BO 设置 `0x8000` 追踪标志，不再从进程级注册表追加其它设备/线程的旧 handle；`msm_bo_finish()` 与 `tu_bo_unmap()` 在 Darwin 上改用 `annibale_drm_unmap()` 并尊重 `never_unmap`，修复 `IOConnectMapMemory64` 旧映射复用与短映射的崩溃链。
+39. `0039-turnip-darwin-link-freedreno-drm.patch`：Darwin 的 `libvulkan_freedreno` 显式链接 `libfreedreno_drm` 并加 `-Wl,-dead_strip`，解析 `_fd_bo_del` 与 `_os_page_size` 等符号，同时避免静态归档把未用的软件路径带进真机库。
+40. `0040-nx789j-sync-wait-any-slices.patch`：`src/vulkan/runtime/vk_sync.c` 的 `VK_SYNC_WAIT_ANY` 多信号回退从用户态忙等改为：先轮询辅助 sync，再以 1.05/2.05/4.05 ms 有界片在等待对象上进入内核阻塞等待，片后复查辅助 sync 与截止时间，并带空闲自旋保护；对应 metal2vulkan `m2v-complete` 的 timeline semaphore 等待，避免每帧数万次 `0x47` 轮询。
 
 `rebase-26/` 下的补丁按文件名顺序应用。两个 `0004` 开头的补丁分别来自 Turnip 与 A830 两条工作，修改的文件互不重叠。应用这一层补丁后的源码树，加上 `tools/mesa/annibale-drm` 与 `tools/mesa/air`，就是真机 AIR 库的构建源；`PREPARE=1 VERSION=26.2.5 SHA256=… REBASE=26 tools/mk-mesa.sh` 只执行到这一步，arm64e 构建见顶层 `tools/k90auto/setup-mesa-arm64e.py`。
 

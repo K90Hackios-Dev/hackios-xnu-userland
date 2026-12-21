@@ -666,8 +666,8 @@ flash_root(const char *dev)
 	static const struct { const char *from, *to, *what; } bundles[] = {
 		{ "/lib/AnnibaleAudio.driver", "/flash/System/Library/Audio/Plug-Ins/HAL/AnnibaleAudio.driver",
 		  "our audio HAL bundle in /System/Library/Audio/Plug-Ins/HAL" },
-		{ "/lib/AnnibaleMetal.bundle", "/flash/System/Library/Extensions/AnnibaleMetal.bundle",
-		  "our Metal driver bundle in /System/Library/Extensions" },
+		{ "/lib/RedwoodMetal.bundle", "/flash/System/Library/Extensions/RedwoodMetal.bundle",
+		  "the NX AdrenoMetal + metal2vulkan bundle in /System/Library/Extensions" },
 	};
 	for (unsigned i = 0; i < sizeof(bundles) / sizeof(bundles[0]); i++) {
 		if (stat(in_image(bundles[i].from), &fw_st) == 0) {

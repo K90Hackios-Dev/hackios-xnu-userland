@@ -147,10 +147,7 @@ if [ -d "$IOS/rootfs/usr/lib" ]; then
 		. ../tools/mesa-stamp.sh
 		MESA_FROM=$(mesa_from_stamp .. 26.2.5 26)
 		[ "$(cat $M/built-from 2>/dev/null)" = "$MESA_FROM" ] || env $MESA_BUILD ../tools/mk-mesa.sh
-		[ "$(cat $M/built-from-air 2>/dev/null)" = "$(mesa_air_stamp ..)" ] || {
-			echo "build.sh: tools/mesa/air/ has changed since libannibaleair.dylib was built"
-			env AIR=1 $MESA_BUILD ../tools/mk-mesa.sh
-		}
+		# AIR/AnnibaleMetal build disabled: RedwoodMetal/Turnip is the only GPU stack.
 		./mkeagl.py src/gfx/eagl_slots.txt $M/gl.xml $M/exported-gl.txt src/gfx/eagl.c > obj/eagl_gen.h
 		$DYN -dynamiclib -install_name /annibale/lib/libannibale-gl.dylib -Iobj -framework CoreFoundation \
 			-framework IOKit -framework IOSurface -lobjc $M/libOSMesa.8.dylib -o obj/libannibale-gl.dylib \
@@ -158,8 +155,7 @@ if [ -d "$IOS/rootfs/usr/lib" ]; then
 		$DYN -framework CoreFoundation -framework IOKit $M/libOSMesa.8.dylib -o obj/gl_test src/tests/gl_test.c
 		$DYN $M/libOSMesa.8.dylib -o obj/u2f_test src/tests/u2f_test.c
 		cp $M/libOSMesa.8.dylib obj/
-		[ -f $M/air_run ] && cp $M/air_run obj/air_run
-		[ -f $M/libannibaleair.dylib ] && cp $M/libannibaleair.dylib obj/
+		# AIR tools disabled.
 		sign_adhoc obj/libannibale-gl.dylib
 		sign_adhoc obj/gl_test
 		[ -f obj/u2f_test ] && sign_adhoc obj/u2f_test
@@ -295,25 +291,14 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	fi
 
 	mkdir -p root/dev root/private/var root/lib
-	for l in libannibale.dylib libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
+	for l in libannibale.dylib libannibale-sb26.dylib \
 		libannibale-media.dylib libannibale-vt.dylib libannibale-store.dylib \
 		libannibale-fairplay.dylib libannibale-app.dylib libannibale-tweaks.dylib \
-		libannibalemetal.dylib libannibale-bb.dylib; do
+		libannibale-bb.dylib libannibale-metalcopyfix.dylib; do
 		[ -f obj/$l ] && cp obj/$l root/lib/
 	done
 
-	air_lib=${AIR_DYLIB:-../out/ios26-resume/bbmetal-device/libannibaleair.dylib}
-	if [ -f "$air_lib" ]; then
-		case " $(lipo -archs "$air_lib" 2>/dev/null) " in
-		*" arm64e "*) ;;
-		*)
-			echo "build.sh: $air_lib is '$(lipo -archs "$air_lib" 2>/dev/null)', and this image's processes load arm64e" >&2
-			echo "build.sh: point AIR_DYLIB at a arm64e build of tools/mesa/air/" >&2
-			exit 1
-			;;
-		esac
-		cp "$air_lib" root/lib/libannibaleair.dylib
-	fi
+	# AIR library staging disabled (RedwoodMetal/Turnip only).
 
 	if [ -f obj/AnnibaleAudio ]; then
 		mkdir -p root/lib/AnnibaleAudio.driver
@@ -321,10 +306,21 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		cp src/services/audio_plugin.plist root/lib/AnnibaleAudio.driver/Info.plist
 	fi
 
-	if [ -f obj/AnnibaleMetal ]; then
-		mkdir -p root/lib/AnnibaleMetal.bundle
-		cp obj/AnnibaleMetal root/lib/AnnibaleMetal.bundle/
-		cp src/gfx/metal_plugin.plist root/lib/AnnibaleMetal.bundle/Info.plist
+	# AnnibaleMetal fallback bundle disabled.
+
+	# NX789J's AdrenoMetal + metal2vulkan frontend, staged from the local prebuilt bundle
+	# (prebuilt-nx-v76, kept out of Git).
+	redwood_src=${REDWOOD_METAL_DIR:-../prebuilt-nx-v76}
+	if [ -f "$redwood_src/RedwoodMetal" ] && [ -f "$redwood_src/libvulkan_freedreno.dylib" ]; then
+		mkdir -p root/lib/RedwoodMetal.bundle
+		cp "$redwood_src/RedwoodMetal" root/lib/RedwoodMetal.bundle/RedwoodMetal
+		cp "$redwood_src/libvulkan_freedreno.dylib" root/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib
+		cp src/gfx/redwood_metal_plugin.plist root/lib/RedwoodMetal.bundle/Info.plist
+		[ -f "$redwood_src/NativeAdrenoMetal.clients" ] && cp "$redwood_src/NativeAdrenoMetal.clients" root/lib/RedwoodMetal.bundle/
+		if [ -f "$redwood_src/redwood-metal-primer" ]; then
+			cp "$redwood_src/redwood-metal-primer" root/bin/redwood-metal-primer
+			chmod 0755 root/bin/redwood-metal-primer
+		fi
 	fi
 
 	if [ -n "$GL" ]; then
@@ -636,7 +632,8 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/$DSC ] &&
 	ln -sf /annibale/lib/AnnibaleAudio.driver sysroot/System/Library/Audio/Plug-Ins/HAL/AnnibaleAudio.driver
 
 	mkdir -p sysroot/System/Library/Extensions
-	ln -sf /annibale/lib/AnnibaleMetal.bundle sysroot/System/Library/Extensions/AnnibaleMetal.bundle
+	# AnnibaleMetal fallback symlink disabled.
+	[ -d root/lib/RedwoodMetal.bundle ] && ln -sf /annibale/lib/RedwoodMetal.bundle sysroot/System/Library/Extensions/RedwoodMetal.bundle
 
 	mkdir -p sysroot/System/Cryptexes
 	rm -rf sysroot/System/Cryptexes/OS sysroot/System/Cryptexes/App

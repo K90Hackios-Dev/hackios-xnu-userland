@@ -57,12 +57,13 @@ TARGETS = [
         ],
         "flags": ["-Os", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "Metal", "-lobjc", "-lMobileGestalt"],
     },
+    # Legacy sbmetal-experiment target disabled: RedwoodMetal is the only Metal plugin.
     {
-        "name": "libannibale-sbmetal-experiment.dylib",
+        "name": "libannibale-metalcopyfix.dylib",
         "type": "dylib",
-        "install_name": "/annibale/lib/libannibale-sbmetal-experiment.dylib",
-        "sources": ["src/inject/sb_metal_experiment.m"],
-        "flags": ["-Os", "-fno-objc-arc", "-Wall", "-Wextra", "-Werror", "-framework", "Foundation", "-framework", "Metal", "-framework", "UIKit", "-framework", "IOKit", "-lobjc"],
+        "install_name": "/annibale/lib/libannibale-metalcopyfix.dylib",
+        "sources": ["src/inject/metalcopyfix.m"],
+        "flags": ["-O1", "-fno-objc-arc", "-framework", "Foundation", "-framework", "Metal", "-lobjc"],
     },
 
     # 2. General dynamic executables & diagnostics
@@ -280,12 +281,7 @@ TARGETS = [
         "sources": ["src/services/audio_plugin.c"],
         "flags": ["-O1", "-framework", "CoreFoundation"],
     },
-    {
-        "name": "AnnibaleMetal",
-        "type": "bundle",
-        "sources": ["{DRV}/annibalemetal.m", "{DRV}/annibaledrawable.m"],
-        "flags": ["-O1", "-fno-objc-arc", "-framework", "Foundation", "-framework", "IOKit", "-framework", "Metal", "-lobjc"],
-    },
+    # Legacy AnnibaleMetal/AIR driver bundle disabled.
 ]
 
 
@@ -649,7 +645,7 @@ def main():
     if args.target:
         target_list = [t for t in TARGETS if t["name"] == args.target]
     elif args.minimal:
-        core_names = {"input26-service", "libannibale-sb26.dylib", "libannibale-sbmetal-experiment.dylib"}
+        core_names = {"input26-service", "libannibale-sb26.dylib"}
         target_list = [t for t in TARGETS if t["name"] in core_names]
 
     total_targets = len(target_list)

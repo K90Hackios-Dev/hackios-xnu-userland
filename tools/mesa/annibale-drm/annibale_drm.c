@@ -15,6 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach_time.h>
+#endif
 
 #include <IOKit/IOKitLib.h>
 
@@ -27,6 +30,128 @@
 
 static io_connect_t connection;
 static int connection_fd = -1;
+
+#define ANNIBALE_SURFACE_NOTES  256
+#define ANNIBALE_HOST_HANDLES   512
+#define ANNIBALE_SURFACE_HANDLES 256
+#define ANNIBALE_SUBMIT_BO_TRACK 0x8000u
+
+struct annibale_surface_note {
+	uint32_t id;
+	uint64_t base, bytes;
+};
+struct annibale_host_entry {
+	uint32_t handle;
+	uint64_t addr, bytes;
+	uint8_t dirty;
+};
+struct annibale_surface_handle {
+	uint32_t handle, surface;
+};
+static struct annibale_surface_note surface_notes[ANNIBALE_SURFACE_NOTES];
+static struct annibale_host_entry host_entries[ANNIBALE_HOST_HANDLES];
+static struct annibale_surface_handle surface_handles[ANNIBALE_SURFACE_HANDLES];
+static unsigned host_entry_count, surface_handle_count;
+static uint32_t surface_note_next;
+static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Serializes kernel submits against GEM_CLOSE so an extra-BO snapshot cannot outlive its
+ * handle between annibale_drm_extra_bos() and the kernel submit that consumes it. */
+static pthread_mutex_t submit_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+note_surface_handle_locked(uint32_t handle, uint32_t surface)
+{
+	for (unsigned i = 0; i < surface_handle_count; i++) {
+		if (surface_handles[i].handle == handle) {
+			surface_handles[i].surface = surface;
+			return;
+		}
+	}
+	if (surface_handle_count < ANNIBALE_SURFACE_HANDLES) {
+		surface_handles[surface_handle_count++] = (struct annibale_surface_handle){ handle, surface };
+	}
+}
+
+static void
+forget_handle(uint32_t handle)
+{
+	pthread_mutex_lock(&registry_lock);
+	for (unsigned i = 0; i < host_entry_count; i++) {
+		if (host_entries[i].handle == handle) {
+			host_entries[i] = host_entries[--host_entry_count];
+			break;
+		}
+	}
+	for (unsigned i = 0; i < surface_handle_count; i++) {
+		if (surface_handles[i].handle == handle) {
+			surface_handles[i] = surface_handles[--surface_handle_count];
+			break;
+		}
+	}
+	pthread_mutex_unlock(&registry_lock);
+}
+
+__attribute__((visibility("default"))) void
+tu_darwin_note_surface(uint32_t id, const void *base, uint64_t bytes)
+{
+	if (base == NULL) {
+		return;
+	}
+	const uint64_t addr = (uint64_t)(uintptr_t)base;
+	const uint64_t span = bytes ? bytes : 1;
+	const uint64_t end = addr + span;
+
+	pthread_mutex_lock(&registry_lock);
+	for (unsigned i = 0; i < ANNIBALE_SURFACE_NOTES; i++) {
+		struct annibale_surface_note *n = &surface_notes[i];
+		if (n->id == 0) {
+			continue;
+		}
+		const uint64_t nb = n->base, ne = nb + (n->bytes ? n->bytes : 1);
+		if (addr < ne && nb < end) {
+			n->id = 0;
+			n->base = n->bytes = 0;
+		}
+	}
+	if (id != 0 && id != 0xffffffffu) {
+		unsigned at = surface_note_next % ANNIBALE_SURFACE_NOTES;
+		for (unsigned i = 0; i < ANNIBALE_SURFACE_NOTES; i++) {
+			if (surface_notes[i].id == 0) {
+				at = i;
+				break;
+			}
+		}
+		surface_notes[at].id = id;
+		surface_notes[at].base = addr;
+		surface_notes[at].bytes = bytes;
+		if (at == surface_note_next % ANNIBALE_SURFACE_NOTES) {
+			surface_note_next++;
+		}
+	}
+	pthread_mutex_unlock(&registry_lock);
+}
+
+__attribute__((visibility("default"))) void
+tu_darwin_touch_host(const void *ptr, uint64_t bytes)
+{
+	pthread_mutex_lock(&registry_lock);
+	if (ptr == NULL || bytes == 0) {
+		for (unsigned i = 0; i < host_entry_count; i++) {
+			host_entries[i].dirty = 1;
+		}
+	} else {
+		const uint64_t addr = (uint64_t)(uintptr_t)ptr;
+		const uint64_t end = addr + bytes;
+		for (unsigned i = 0; i < host_entry_count; i++) {
+			const uint64_t hb = host_entries[i].addr;
+			const uint64_t he = hb + (host_entries[i].bytes ? host_entries[i].bytes : 1);
+			if (addr < he && hb < end) {
+				host_entries[i].dirty = 1;
+			}
+		}
+	}
+	pthread_mutex_unlock(&registry_lock);
+}
 
 int
 drmOpenWithType(const char *name, const char *busid, int type)
@@ -157,6 +282,25 @@ struct annibale_memory_request {
 	uint64_t address, size;
 	uint32_t handle, pad;
 };
+
+static int call(unsigned number, void *data, size_t size);
+
+static int
+import_host_request(uint64_t address, uint64_t bytes, uint32_t *handle)
+{
+	struct annibale_memory_request request = { address, bytes, 0, 0 };
+	const char *enabled = getenv("TU_DARWIN_HOST_IMPORT");
+
+	if (enabled != NULL && enabled[0] == '0') {
+		errno = ENOSYS;
+		return -1;
+	}
+	if (call(GPU_REQUEST_MEMORY, &request, sizeof(request)) != 0) {
+		return -1;
+	}
+	*handle = request.handle;
+	return 0;
+}
 
 static const char *
 alloc_refusal(kern_return_t result)
@@ -321,9 +465,18 @@ call(unsigned number, void *data, size_t size)
 int
 drmIoctl(int fd, unsigned long request, void *arg)
 {
-	int error = call((unsigned)(request & 0xff), arg, IOCPARM_LEN(request));
+	unsigned number = (unsigned)(request & 0xff);
+	int error;
 
 	(void)fd;
+	if (number == 0x09)
+		pthread_mutex_lock(&submit_lock);
+	error = call(number, arg, IOCPARM_LEN(request));
+	if (number == 0x09) {
+		if (arg != NULL)
+			forget_handle(*(const uint32_t *)arg);
+		pthread_mutex_unlock(&submit_lock);
+	}
 	if (error != 0) {
 		errno = error;
 		return -1;
@@ -343,10 +496,18 @@ static int submit_with_syncobjs(struct drm_msm_gem_submit *submit, size_t size);
 int
 drmCommandWriteRead(int fd, unsigned long index, void *data, unsigned long size)
 {
+	int error;
+
 	(void)fd;
 	if (index == DRM_MSM_GEM_SUBMIT && size >= sizeof(struct drm_msm_gem_submit) &&
 	    (((struct drm_msm_gem_submit *)data)->flags & (MSM_SUBMIT_SYNCOBJ_IN | MSM_SUBMIT_SYNCOBJ_OUT))) {
 		return -submit_with_syncobjs(data, size);
+	}
+	if (index == DRM_MSM_GEM_SUBMIT) {
+		pthread_mutex_lock(&submit_lock);
+		error = -call((unsigned)(DRM_COMMAND_BASE + index), data, size);
+		pthread_mutex_unlock(&submit_lock);
+		return error;
 	}
 	return -call((unsigned)(DRM_COMMAND_BASE + index), data, size);
 }
@@ -412,7 +573,10 @@ annibale_drm_map(int fd, uint32_t handle, uint64_t size)
 
 	ended = now_us();
 	tally_add(0xf0, ended, ended - began);
-	if (result != 0) {
+	if (result != 0 || address == 0 || (size != 0 && mapped < size)) {
+		if (result == 0 && address != 0) {
+			IOConnectUnmapMemory64(connection, handle, mach_task_self(), address);
+		}
 		return (void *)-1;              /* mmap()'s MAP_FAILED */
 	}
 	return (void *)(uintptr_t)address;
@@ -424,6 +588,9 @@ annibale_drm_unmap(int fd, uint32_t handle, void *address)
 	uint64_t began = now_us(), ended;
 
 	(void)fd;
+	if (address == NULL || address == (void *)-1) {
+		return;
+	}
 	IOConnectUnmapMemory64(connection, handle, mach_task_self(), (mach_vm_address_t)(uintptr_t)address);
 	ended = now_us();
 	tally_add(0xf1, ended, ended - began);
@@ -456,7 +623,118 @@ drmPrimeFDToHandle(int fd, int surface, uint32_t *handle)
 		return -1;
 	}
 	*handle = request.handle;
+	pthread_mutex_lock(&registry_lock);
+	note_surface_handle_locked(request.handle, (uint32_t)surface);
+	pthread_mutex_unlock(&registry_lock);
 	return 0;
+}
+
+int
+annibale_drm_import_host(int fd, uint64_t address, uint64_t bytes, uint32_t flags,
+    uint32_t *handle, uint32_t *surface_id)
+{
+	(void)fd;
+	(void)flags;
+	uint32_t id = 0;
+
+	pthread_mutex_lock(&registry_lock);
+	for (unsigned i = 0; i < ANNIBALE_SURFACE_NOTES; i++) {
+		const struct annibale_surface_note *n = &surface_notes[i];
+		if (n->id != 0 && n->base == address &&
+		    bytes + 16384 >= n->bytes && bytes <= n->bytes + 16384) {
+			id = n->id;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&registry_lock);
+	if (id != 0) {
+		struct annibale_drm_surface request = { .surface = id };
+		int error = call(ANNIBALE_GPU_SURFACE, &request, sizeof(request));
+		if (error != 0) {
+			errno = error;
+			return -1;
+		}
+		pthread_mutex_lock(&registry_lock);
+		note_surface_handle_locked(request.handle, id);
+		pthread_mutex_unlock(&registry_lock);
+		*handle = request.handle;
+		if (surface_id != NULL) {
+			*surface_id = id;
+		}
+		return 0;
+	}
+	if (import_host_request(address, bytes, handle) != 0) {
+		return -1;
+	}
+	pthread_mutex_lock(&registry_lock);
+	if (host_entry_count < ANNIBALE_HOST_HANDLES) {
+		host_entries[host_entry_count++] = (struct annibale_host_entry){
+			.handle = *handle, .addr = address, .bytes = bytes, .dirty = 1
+		};
+	}
+	pthread_mutex_unlock(&registry_lock);
+	if (surface_id != NULL) {
+		*surface_id = 0;
+	}
+	return 0;
+}
+
+/*
+ * NX-style submission augmentation over the K90 msm transport: fence-track every imported
+ * surface with GPU_SUBMIT_BO_TRACK (0x8000) and let selective host flushing mark idle
+ * writable host buffers with the same flag so the kernel skips redundant dc cvac.
+ */
+unsigned
+annibale_drm_extra_bos(struct drm_msm_gem_submit_bo *bos, unsigned nbos, unsigned max)
+{
+	static int selective = -1;
+	(void)max;
+	if (selective < 0) {
+		const char *env = getenv("TU_DARWIN_HOST_SELECTIVE");
+		selective = (env != NULL && env[0] == '1') ? 1 : 0;
+	}
+	/*
+	 * Only annotate BOs that Turnip already put in this submission. Adding handles from the
+	 * process-wide registry here let a handle closed by another thread/device ride along until
+	 * the kernel rejected it; the device's submit_bo_list already carries every live BO.
+	 */
+	pthread_mutex_lock(&registry_lock);
+	/*
+	 * The submission buffer starts from fresh Turnip flags (no TRACK bit), so with selective
+	 * flushing off there is nothing to clear for host buffers. Only surface handles still need
+	 * the bit in non-coherent mode; this avoids scanning every host entry against every live BO.
+	 */
+	if (selective) {
+		for (unsigned h = 0; h < host_entry_count; h++) {
+			uint32_t hfl = MSM_SUBMIT_BO_READ;
+			if (!host_entries[h].dirty) {
+				hfl |= ANNIBALE_SUBMIT_BO_TRACK;
+			}
+			host_entries[h].dirty = 0;
+			for (unsigned at = 0; at < nbos; at++) {
+				if (bos[at].handle != host_entries[h].handle) {
+					continue;
+				}
+				if (hfl & ANNIBALE_SUBMIT_BO_TRACK) {
+					bos[at].flags |= ANNIBALE_SUBMIT_BO_TRACK;
+				} else {
+					bos[at].flags &= ~ANNIBALE_SUBMIT_BO_TRACK;
+				}
+				break;
+			}
+		}
+	}
+	for (unsigned s = 0; s < surface_handle_count; s++) {
+		const uint32_t hnd = surface_handles[s].handle;
+		for (unsigned at = 0; at < nbos; at++) {
+			if (bos[at].handle == hnd) {
+				bos[at].flags |= ANNIBALE_SUBMIT_BO_TRACK;
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&registry_lock);
+	return nbos;
 }
 
 static int
@@ -495,16 +773,54 @@ static struct { bool used, signaled; uint32_t fence; } syncobj[SYNCOBJS];
 static pthread_mutex_t syncobj_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t syncobj_change = PTHREAD_COND_INITIALIZER;
 
-static bool
-fence_done(uint32_t fence)
+/* Nanoseconds of mach_continuous_time(), the clock the kernel compares wait deadlines against. */
+#ifdef __APPLE__
+static uint64_t
+fence_clock_ns(void)
+{
+	mach_timebase_info_data_t tb;
+	uint64_t ticks;
+
+	mach_timebase_info(&tb);
+	ticks = mach_continuous_time();
+	return (ticks / tb.denom) * tb.numer + ((ticks % tb.denom) * tb.numer) / tb.denom;
+}
+#endif
+
+/* Wait up to slice_ns in the kernel for a fence. Returns 0, ETIMEDOUT, or a hard error. */
+static int
+fence_wait_slice(uint32_t fence, int64_t slice_ns)
 {
 	struct drm_msm_wait_fence req = { .fence = fence };
-	struct timespec now;
 
-	clock_gettime(CLOCK_MONOTONIC, &now);
-	req.timeout.tv_sec = now.tv_sec;
-	req.timeout.tv_nsec = now.tv_nsec;
-	return call(DRM_COMMAND_BASE + DRM_MSM_WAIT_FENCE, &req, sizeof(req)) == 0;
+	if (slice_ns <= 0)
+		return ETIMEDOUT;
+#ifdef __APPLE__
+	uint64_t until = fence_clock_ns() + (uint64_t)slice_ns;
+	req.timeout.tv_sec = (int64_t)(until / 1000000000ULL);
+	req.timeout.tv_nsec = (int64_t)(until % 1000000000ULL);
+#else
+	struct timespec until;
+	clock_gettime(CLOCK_MONOTONIC, &until);
+	until.tv_sec += (time_t)(slice_ns / 1000000000LL);
+	until.tv_nsec += (long)(slice_ns % 1000000000LL);
+	if (until.tv_nsec >= 1000000000L) {
+		until.tv_sec++;
+		until.tv_nsec -= 1000000000L;
+	}
+	req.timeout.tv_sec = until.tv_sec;
+	req.timeout.tv_nsec = until.tv_nsec;
+#endif
+	return call(DRM_COMMAND_BASE + DRM_MSM_WAIT_FENCE, &req, sizeof(req));
+}
+
+/* Non-blocking fence status: 0 done, ETIMEDOUT not done, other value hard error. */
+static int
+fence_poll(uint32_t fence)
+{
+	struct drm_msm_wait_fence req = { .fence = fence, .flags = 1u };
+
+	return call(DRM_COMMAND_BASE + DRM_MSM_WAIT_FENCE, &req, sizeof(req));
 }
 
 static bool
@@ -599,79 +915,178 @@ drmSyncobjTransfer(int fd, uint32_t dst, uint64_t dst_point, uint32_t src, uint6
 	return 0;
 }
 
-/* With syncobj_lock held: 1 done, 0 not yet, -1 can never be (no fence and not to wait for one). */
-static int
-syncobj_state(uint32_t handle, unsigned flags)
-{
-	if (syncobj[handle].signaled) {
-		return 1;
-	}
-	if (syncobj[handle].fence != 0) {
-		if (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) {
-			return 1;
-		}
-		if (fence_done(syncobj[handle].fence)) {
-			syncobj[handle].signaled = true;
-			return 1;
-		}
-		return 0;
-	}
-	return (flags & (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)) ? 0 : -1;
-}
-
 int
 drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout_nsec, unsigned flags,
     uint32_t *first_signaled)
 {
 	(void)fd;
+	if (timeout_nsec < 0)
+		timeout_nsec = INT64_MAX;
 	pthread_mutex_lock(&syncobj_lock);
 	for (;;) {
 		unsigned done = 0;
 		int first = -1;
+		unsigned wait_index = 0;
+		uint32_t wait_fence = 0;
+		bool have_wait_fence = false;
+		bool pending_no_fence = false;
 
 		for (unsigned i = 0; i < count; i++) {
-			int state;
-
-			if (!syncobj_valid(handles[i])) {
+			uint32_t handle = handles[i];
+			if (!syncobj_valid(handle)) {
 				pthread_mutex_unlock(&syncobj_lock);
 				errno = EINVAL;
 				return -EINVAL;
 			}
-			state = syncobj_state(handles[i], flags);
-			if (state < 0) {
-				pthread_mutex_unlock(&syncobj_lock);
-				errno = EINVAL;
-				return -EINVAL;
-			}
-			if (state > 0) {
+			if (syncobj[handle].signaled) {
 				done++;
-				if (first < 0) {
+				if (first < 0)
 					first = (int)i;
-				}
+				continue;
 			}
+			if (syncobj[handle].fence != 0) {
+				if (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) {
+					done++;
+					if (first < 0)
+						first = (int)i;
+				} else if (!have_wait_fence) {
+					wait_index = i;
+					wait_fence = syncobj[handle].fence;
+					have_wait_fence = true;
+				}
+				continue;
+			}
+			if (flags & (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT |
+			    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)) {
+				pending_no_fence = true;
+				continue;
+			}
+			pthread_mutex_unlock(&syncobj_lock);
+			errno = EINVAL;
+			return -EINVAL;
 		}
 		if ((flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) ? done == count : done > 0) {
-			if (first_signaled != NULL && first >= 0) {
+			if (first_signaled != NULL && first >= 0)
 				*first_signaled = (uint32_t)first;
-			}
 			pthread_mutex_unlock(&syncobj_lock);
 			return 0;
 		}
 
-		struct timespec now, until;
+		/* WAIT_ANY must look at the other fences too, not only the first pending one. */
+		if (have_wait_fence && !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) && count > 1) {
+			bool any_ready = false;
+			for (unsigned i = 0; i < count; i++) {
+				uint32_t handle = handles[i];
+				int err;
 
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		if ((int64_t)now.tv_sec * 1000000000 + now.tv_nsec >= timeout_nsec) {
-			pthread_mutex_unlock(&syncobj_lock);
-			errno = ETIME;
-			return -ETIME;
+				if (i == wait_index || !syncobj_valid(handle) || syncobj[handle].signaled ||
+				    syncobj[handle].fence == 0 ||
+				    (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE))
+					continue;
+				err = fence_poll(syncobj[handle].fence);
+				if (err == 0) {
+					syncobj[handle].signaled = true;
+					any_ready = true;
+				} else if (err != ETIMEDOUT) {
+					pthread_mutex_unlock(&syncobj_lock);
+					errno = err;
+					return -err;
+				}
+			}
+			if (any_ready)
+				continue;
 		}
-		/* a fence is looked at again every 100 us; a syncobj without one waits to be given one */
+
+		int64_t remaining_ns = INT64_MAX;
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (timeout_nsec != INT64_MAX) {
+			int64_t now_ns = (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
+			if (now_ns >= timeout_nsec) {
+				/* Zero-timeout polls still have to observe an already retired fence. */
+				for (unsigned i = 0; i < count; i++) {
+					uint32_t handle = handles[i];
+					int err;
+
+					if (!syncobj_valid(handle) || syncobj[handle].signaled ||
+					    syncobj[handle].fence == 0 ||
+					    (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE))
+						continue;
+					err = fence_poll(syncobj[handle].fence);
+					if (err == 0)
+						syncobj[handle].signaled = true;
+					else if (err != ETIMEDOUT) {
+						pthread_mutex_unlock(&syncobj_lock);
+						errno = err;
+						return -err;
+					}
+				}
+				unsigned done2 = 0;
+				int first2 = -1;
+				for (unsigned i = 0; i < count; i++) {
+					uint32_t handle = handles[i];
+					if (syncobj[handle].signaled ||
+					    ((flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) &&
+					     syncobj[handle].fence != 0)) {
+						done2++;
+						if (first2 < 0)
+							first2 = (int)i;
+					}
+				}
+				if ((flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) ? done2 == count : done2 > 0) {
+					if (first_signaled != NULL && first2 >= 0)
+						*first_signaled = (uint32_t)first2;
+					pthread_mutex_unlock(&syncobj_lock);
+					return 0;
+				}
+				pthread_mutex_unlock(&syncobj_lock);
+				errno = ETIME;
+				return -ETIME;
+			}
+			remaining_ns = timeout_nsec - now_ns;
+		}
+
+		if (have_wait_fence) {
+			int64_t slice_ns = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) ? 5000000LL : 2000000LL;
+			int err;
+
+			if (slice_ns > remaining_ns)
+				slice_ns = remaining_ns;
+			pthread_mutex_unlock(&syncobj_lock);
+			err = fence_wait_slice(wait_fence, slice_ns);
+			pthread_mutex_lock(&syncobj_lock);
+			if (err == 0) {
+				for (unsigned i = 0; i < count; i++) {
+					uint32_t handle = handles[i];
+					if (syncobj_valid(handle) && syncobj[handle].fence == wait_fence)
+						syncobj[handle].signaled = true;
+				}
+				pthread_cond_broadcast(&syncobj_change);
+			} else if (err != ETIMEDOUT && err != ETIME) {
+				pthread_mutex_unlock(&syncobj_lock);
+				errno = err;
+				return -err;
+			}
+			continue;
+		}
+		if (!pending_no_fence) {
+			pthread_mutex_unlock(&syncobj_lock);
+			errno = EINVAL;
+			return -EINVAL;
+		}
+		/* No fence has been attached yet: sleep until a submit broadcasts one, with a
+		 * bounded wakeup so an external fence update cannot leave us asleep forever. */
+		struct timespec until;
+		/* pthread_cond_timedwait uses CLOCK_REALTIME on Darwin; a CLOCK_MONOTONIC deadline
+		 * is already in the past and turns this wait into a busy spin. */
 		clock_gettime(CLOCK_REALTIME, &until);
-		until.tv_nsec += 100000;
-		if (until.tv_nsec >= 1000000000) {
+		long add_ns = 10000000L;
+		if (remaining_ns < add_ns)
+			add_ns = (long)remaining_ns;
+		until.tv_nsec += add_ns;
+		if (until.tv_nsec >= 1000000000L) {
 			until.tv_sec++;
-			until.tv_nsec -= 1000000000;
+			until.tv_nsec -= 1000000000L;
 		}
 		pthread_cond_timedwait(&syncobj_change, &syncobj_lock, &until);
 	}
@@ -704,6 +1119,7 @@ submit_with_syncobjs(struct drm_msm_gem_submit *submit, size_t size)
 	submit->flags = flags & ~(MSM_SUBMIT_SYNCOBJ_IN | MSM_SUBMIT_SYNCOBJ_OUT);
 	submit->in_syncobjs = submit->out_syncobjs = 0;
 	submit->nr_in_syncobjs = submit->nr_out_syncobjs = submit->syncobj_stride = 0;
+	pthread_mutex_lock(&submit_lock);
 	error = call(DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT, submit, size);
 	if (error == 0 && (flags & MSM_SUBMIT_SYNCOBJ_OUT)) {
 		pthread_mutex_lock(&syncobj_lock);
@@ -718,5 +1134,6 @@ submit_with_syncobjs(struct drm_msm_gem_submit *submit, size_t size)
 		pthread_cond_broadcast(&syncobj_change);
 		pthread_mutex_unlock(&syncobj_lock);
 	}
+	pthread_mutex_unlock(&submit_lock);
 	return error;
 }

@@ -1,0 +1,18 @@
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -138,6 +138,7 @@
+   tu_deps += dep_libdrm
+   if host_machine.system() == 'darwin'
+     libtu_files += files('../../annibale-drm/annibale_drm.c')
++    tu_deps += declare_dependency(link_with : libfreedreno_drm)
+   endif
+ endif
+ 
+@@ -145,6 +146,7 @@
+ tu_darwin_link_args = []
+ if host_machine.system() == 'darwin'
+   tu_darwin_link_args += '-Wl,-undefined,dynamic_lookup'
++  tu_darwin_link_args += '-Wl,-dead_strip'
+ endif
+ 
+ if freedreno_kmds.contains('virtio')

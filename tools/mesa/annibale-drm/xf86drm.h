@@ -111,6 +111,18 @@ struct annibale_drm_surface {
 };
 int annibale_drm_surface(int fd, struct annibale_drm_surface *surface);
 
+/* Not libdrm's: the NX789J transport pieces over AnnibaleGPU's 0x7c/0x7e/0x8000 contract. */
+struct drm_msm_gem_submit_bo;
+struct rw_surface_note {
+	uint32_t id;
+	uint64_t base, bytes;
+};
+__attribute__((visibility("default"))) void tu_darwin_note_surface(uint32_t id, const void *base, uint64_t bytes);
+__attribute__((visibility("default"))) void tu_darwin_touch_host(const void *ptr, uint64_t bytes);
+int annibale_drm_import_host(int fd, uint64_t address, uint64_t bytes, uint32_t flags,
+    uint32_t *handle, uint32_t *surface_id);
+unsigned annibale_drm_extra_bos(struct drm_msm_gem_submit_bo *bos, unsigned nbos, unsigned max);
+
 #ifdef __cplusplus
 }
 #endif
