@@ -365,6 +365,22 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	fi
 
 	mkdir -p root/dev root/private/var root/lib
+	apple_spu_plist=$IOS/rootfs/System/Library/Extensions/AppleSPU.kext/PlugIns/AppleSPULib.plugin/Info.plist
+	if [ -f obj/AppleSPULib ] && [ -f "$apple_spu_plist" ]; then
+		mkdir -p root/lib/AppleSPULib.plugin
+		cp obj/AppleSPULib root/lib/AppleSPULib.plugin/AppleSPULib
+		cp "$apple_spu_plist" root/lib/AppleSPULib.plugin/Info.plist
+	else
+		echo "build.sh: the AppleSPULib bundle shim was not built" >&2
+	fi
+	iohidlib_plist=$IOS/rootfs/System/Library/Extensions/IOHIDFamily.kext/PlugIns/IOHIDLib.plugin/Info.plist
+	if [ -f obj/IOHIDLib ] && [ -f "$iohidlib_plist" ]; then
+		mkdir -p root/lib/IOHIDLib.plugin
+		cp obj/IOHIDLib root/lib/IOHIDLib.plugin/IOHIDLib
+		cp "$iohidlib_plist" root/lib/IOHIDLib.plugin/Info.plist
+	else
+		echo "build.sh: the IOHIDLib bundle shim was not built" >&2
+	fi
 	for l in libannibale.dylib libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
 		libannibale-media.dylib libannibale-vt.dylib libannibale-store.dylib \
 		libannibale-fairplay.dylib libannibale-app.dylib libannibale-tweaks.dylib \

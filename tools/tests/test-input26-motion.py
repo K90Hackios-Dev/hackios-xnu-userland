@@ -12,6 +12,7 @@ if sys.platform != "darwin":
 SOURCE = Path(__file__).resolve().parents[2] / "userland/src/services"
 CHECK = r'''
 #include <assert.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <unistd.h>
 
@@ -87,6 +88,54 @@ main(void)
 	assert(!motion_dispatch_due(HID_EVENT_TYPE_ACCEL));
 	usleep(60000);
 	assert(motion_dispatch_due(HID_EVENT_TYPE_ACCEL));
+
+	struct input26_motion_fusion fusion;
+	struct input26_spu_motion_report report;
+	const int32_t upright[3] = { 0, 9810, 0 };
+	const int32_t still[3] = { 0, 0, 0 };
+	input26_motion_fusion_reset(&fusion);
+	assert(input26_motion_fusion_feed_accel(&fusion, upright));
+	assert(input26_motion_fusion_feed_gyro(&fusion, still, 1000000000ULL, &report));
+	assert(report.bytes[0] == 3);
+	assert(report.bytes[1] == 0 && report.bytes[2] == 1);
+	float qx, qy, qz, qw, gx, gy, gz;
+	memcpy(&qx, report.bytes + 12, sizeof(qx));
+	memcpy(&qy, report.bytes + 16, sizeof(qy));
+	memcpy(&qz, report.bytes + 20, sizeof(qz));
+	memcpy(&qw, report.bytes + 24, sizeof(qw));
+	assert(fabsf(qx - 0.70710678f) < 0.001f);
+	assert(fabsf(qy) < 0.001f && fabsf(qz) < 0.001f);
+	assert(fabsf(qw - 0.70710678f) < 0.001f);
+	gx = 2.0f * (qy * qw - qx * qz);
+	gy = -2.0f * (qx * qw + qy * qz);
+	gz = 2.0f * (qx * qx + qy * qy) - 1.0f;
+	assert(fabsf(gx) < 0.001f && fabsf(gy + 1.0f) < 0.001f);
+	assert(fabsf(gz) < 0.001f);
+	memcpy(&gx, report.bytes + 40, sizeof(gx));
+	memcpy(&gy, report.bytes + 44, sizeof(gy));
+	memcpy(&gz, report.bytes + 48, sizeof(gz));
+	assert(fabsf(gx) < 0.001f && fabsf(gy) < 0.001f);
+	assert(fabsf(gz) < 0.001f);
+	const int32_t flat[3] = { 0, 0, 9810 };
+	const int32_t pitch_rate[3] = { 1571, 0, 0 };
+	input26_motion_fusion_reset(&fusion);
+	assert(input26_motion_fusion_feed_accel(&fusion, flat));
+	fusion.have_gravity = false;
+	assert(input26_motion_fusion_feed_gyro(&fusion, pitch_rate, 1000000000ULL, &report));
+	for (unsigned step = 1; step <= 100; step++) {
+		assert(input26_motion_fusion_feed_gyro(&fusion, pitch_rate,
+		    1000000000ULL + (uint64_t)step * 10000000ULL, &report));
+	}
+	memcpy(&qx, report.bytes + 12, sizeof(qx));
+	memcpy(&qy, report.bytes + 16, sizeof(qy));
+	memcpy(&qz, report.bytes + 20, sizeof(qz));
+	memcpy(&qw, report.bytes + 24, sizeof(qw));
+	gx = 2.0f * (qy * qw - qx * qz);
+	gy = -2.0f * (qx * qw + qy * qz);
+	gz = 2.0f * (qx * qx + qy * qy) - 1.0f;
+	assert(fabsf(fabsf(gx)) < 0.002f);
+	assert(fabsf(gy + 1.0f) < 0.002f);
+	assert(fabsf(fabsf(gz)) < 0.002f);
 	return 0;
 }
 '''
@@ -97,6 +146,7 @@ with tempfile.TemporaryDirectory(prefix="input26-motion-") as tmp:
     src.write_text(CHECK)
     subprocess.run(["cc", "-Os", "-fblocks", "-I", str(SOURCE), "-Wl,-dead_strip",
                     "-Wl,-undefined,dynamic_lookup", "-framework", "CoreFoundation",
-                    "-framework", "IOKit", str(src), "-o", str(exe)], check=True)
+                    "-framework", "IOKit", str(SOURCE / "input26_motion_fusion.c"),
+                    str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=10)
 print("PASS: input26 motion ReportInterval gating")
