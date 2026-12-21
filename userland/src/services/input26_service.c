@@ -1261,9 +1261,9 @@ orientation_from_accel(const struct annibale_motion_snapshot_v2 *sample)
 		return z > 0 ? 5 : 6;          /* face up / face down */
 	}
 	if (ax > ay) {
-		return x > 0 ? 4 : 3;          /* landscape right / left */
+		return x > 0 ? 3 : 4;          /* landscape left / right */
 	}
-	return y >= 0 ? 2 : 1;             /* portrait upside down / portrait */
+	return y >= 0 ? 1 : 2;             /* portrait / portrait upside down */
 }
 static IOHIDEventRef create_motion_event_from_sample(uint32_t type, const struct annibale_motion_snapshot_v2 *sample)
 {
