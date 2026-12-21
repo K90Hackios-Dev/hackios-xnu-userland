@@ -124,6 +124,21 @@ main(void)
 	assert(fabsf(gz) < 0.001f);
 	const int32_t flat[3] = { 0, 0, 9810 };
 	const int32_t pitch_rate[3] = { 1571, 0, 0 };
+	const int32_t orientations[][4] = {
+		{ 9807, 0, 0, 3 },
+		{ -9807, 0, 0, 4 },
+		{ 0, 9807, 0, 1 },
+		{ 0, -9807, 0, 2 },
+		{ 0, 0, 9807, 5 },
+		{ 0, 0, -9807, 6 },
+	};
+	for (unsigned i = 0; i < sizeof(orientations) / sizeof(orientations[0]); i++) {
+		struct annibale_motion_snapshot_v2 orientation_sample = { 0 };
+		for (unsigned axis = 0; axis < 3; axis++) {
+			orientation_sample.sample.xyz_milli[axis] = orientations[i][axis];
+		}
+		assert(orientation_from_accel(&orientation_sample) == orientations[i][3]);
+	}
 	input26_motion_fusion_reset(&fusion);
 	assert(input26_motion_fusion_feed_accel(&fusion, flat));
 	fusion.have_gravity = false;
