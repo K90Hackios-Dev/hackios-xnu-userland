@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/sysctl.h>
+#include "../annibale_boot_args.h"
 #include <unistd.h>
 #include <IOKit/IOKitLib.h>
 #include "annibale_input.h"
@@ -1505,9 +1506,8 @@ input_run(void)
         (unsigned)QOS_CLASS_USER_INTERACTIVE, qos_set, qos_get,
         (unsigned)thread_qos, thread_relative);
 	{
-		char arguments[1024] = "";
-		size_t size = sizeof(arguments) - 1;
-		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+		annibale_boot_args arguments;
+		if (annibale_read_boot_args(arguments) == 0) {
 			touch_latency = strstr(arguments, "touch_lat=1") != NULL;
 			mag_enabled = strstr(arguments, "sensors_mag_diag=0") == NULL;
 		}
