@@ -78,6 +78,15 @@ for d in rootfs cryptex cryptex-app; do
 	exit 1
 done
 
+# Apple services (Apple ID / iCloud / APNs / App Store) port from NX789J v76.
+# 0 = off (default, untouched baseline), 1 = Anisette + account/iCloud dylib,
+# 2 = + FPFS hooks + bird, 3 = + apsd, 4 = + FairPlay fp dylib + App Store.
+APPLE_SERVICES=${APPLE_SERVICES:-0}
+case "$APPLE_SERVICES" in
+[0-4]) ;;
+*) echo "build.sh: APPLE_SERVICES must be 0..4" >&2; exit 1 ;;
+esac
+
 IOS_JOBS=${JOBS-"
 	com.apple.notifyd com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.system com.apple.logd
 	com.apple.syslogd com.apple.distnoted.xpc.daemon com.apple.diagnosticd com.apple.fseventsd
@@ -91,6 +100,12 @@ if [ "${JOBS+x}" != x ]; then
 	IOS_JOBS="$IOS_JOBS com.apple.systemstatusd com.apple.fontservicesd com.apple.mobile.lockdown"
 fi
 [ "${WIFID-1}" != 0 ] && IOS_JOBS="$IOS_JOBS com.apple.wifid com.apple.wifip2pd"
+if [ "${JOBS+x}" != x ] && [ "$APPLE_SERVICES" -ge 1 ]; then
+	IOS_JOBS="$IOS_JOBS com.apple.cloudd com.apple.accountsd com.apple.appleaccountd com.apple.akd com.apple.cdpd com.apple.cloudphotod com.apple.SecureBackupDaemon com.apple.ckdiscretionaryd com.apple.ind com.apple.familycircled com.apple.passd"
+	[ "$APPLE_SERVICES" -ge 2 ] && IOS_JOBS="$IOS_JOBS com.apple.bird"
+	[ "$APPLE_SERVICES" -ge 3 ] && IOS_JOBS="$IOS_JOBS com.apple.apsd"
+	[ "$APPLE_SERVICES" -ge 4 ] && IOS_JOBS="$IOS_JOBS com.apple.appstored"
+fi
 
 BB_LAND_MASK=${BB_LAND_MASK:-0}
 case "$BB_LAND_MASK" in
@@ -105,6 +120,28 @@ INJECT=${INJECT-"/annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard Me
 [ -n "$STOREFRONT" ] && INJECT="$INJECT
 /annibale/lib/libannibale-store.dylib appstored AppStore
 /annibale/lib/libannibale-fairplay.dylib fairplayd.H2"
+
+if [ -n "$STOREFRONT" ] && [ "$APPLE_SERVICES" -ge 4 ]; then
+	echo "build.sh: STOREFRONT=1 conflicts with APPLE_SERVICES=4 (AppStore/appstored hooks)" >&2
+	exit 1
+fi
+
+if [ "$APPLE_SERVICES" -ge 1 ]; then
+	apple_store_names="Preferences accountsd appleaccountd akd mobileactivationd amsaccountsd amsengagementd storekitd itunesstored jetpackassetd itunescloudd amsondevicestoraged adprivacyd promotedcontentd absd installd installcoordinationd cdpd cloudd cloudphotod dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing ind familycircled passd"
+	[ "$APPLE_SERVICES" -ge 2 ] && apple_store_names="$apple_store_names bird"
+	[ "$APPLE_SERVICES" -ge 3 ] && apple_store_names="$apple_store_names apsd"
+	[ "$APPLE_SERVICES" -ge 4 ] && apple_store_names="$apple_store_names AppStore appstored"
+	INJECT="$INJECT
+/annibale/lib/libredwood26_store.dylib $apple_store_names"
+fi
+if [ "$APPLE_SERVICES" -ge 2 ]; then
+	INJECT="$INJECT
+/annibale/lib/libredwood26_fp.dylib fileproviderd LocalStorageFileProvider"
+fi
+if [ "$APPLE_SERVICES" -ge 4 ]; then
+	INJECT="$INJECT
+/annibale/lib/libredwood26_fp.dylib runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview VoiceMemos com.apple.MobileInstallationHelperService installd installcoordinationd com.apple.DocumentManager.Service"
+fi
 
 INJECT="$INJECT
 /annibale/lib/libannibale-bb.dylib CommCenter"
@@ -135,8 +172,41 @@ done
 
 if [ "$(uname)" = Darwin ]; then
 	DYN="/usr/bin/xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O1 $SRC_INC"
+	CXX="/usr/bin/xcrun -sdk iphoneos clang++ -arch arm64e -miphoneos-version-min=26.0 -O1 $SRC_INC"
 else
 	DYN="xnu-clang -arch arm64e -isysroot ../xnu-deps/26/sdk/iPhoneOS.sdk -miphoneos-version-min=26.0 -O1 $SRC_INC"
+	CXX="xnu-clang++ -arch arm64e -isysroot ../xnu-deps/26/sdk/iPhoneOS.sdk -miphoneos-version-min=26.0 -O1 $SRC_INC"
+fi
+
+# --- Apple services userland (NX789J v76 port), gated by APPLE_SERVICES ---------------------------
+if [ "$APPLE_SERVICES" -ge 1 ]; then
+	mkdir -p obj
+	AAPL_DEPS=${AAPL_DEPS:-../xnu-deps/aapl}
+	[ -s "$AAPL_DEPS/arm64e/libapple_auth_adi_arm64e.a" ] && [ -s "$AAPL_DEPS/arm64e/libmbedcrypto_arm64e.a" ] || {
+		echo "build.sh: MISSING apple-auth/mbedtls arm64e static libs under AAPL_DEPS=$AAPL_DEPS" >&2
+		echo "build.sh: need apple-auth v0.1.3 + MbedTLS v3.6.2 (see docs/fairplay_appstore_guide.md of NX789J v76)" >&2
+		exit 1
+	}
+	$DYN -Isrc/nx789j -Os -fobjc-arc -fblocks -dynamiclib -Wall -Wextra -Wno-deprecated-declarations \
+		-install_name /annibale/lib/libredwood26_store.dylib \
+		-framework Foundation -framework CoreFoundation -framework Security -lobjc \
+		-o obj/libredwood26_store.dylib src/nx789j/inject_store26.m || exit 1
+	sign_adhoc obj/libredwood26_store.dylib
+	$CXX -Isrc/nx789j -std=c++20 -Os -fobjc-arc -Wall -Wextra \
+		-I"$AAPL_DEPS/apple-auth/include" -I"$AAPL_DEPS/arm64e/aa_inc" -I"$AAPL_DEPS/mbedtls/include" \
+		src/nx789j/redwood_anisetted.mm \
+		"$AAPL_DEPS/arm64e/libapple_auth_adi_arm64e.a" \
+		"$AAPL_DEPS/arm64e/libmbedcrypto_arm64e.a" \
+		-framework Foundation -framework Security \
+		-o obj/redwood_anisetted || exit 1
+	sign_adhoc obj/redwood_anisetted
+	$DYN -Isrc/nx789j -Os -dynamiclib -Wall -Wextra \
+		-install_name /annibale/lib/libredwood26_fp.dylib -lobjc \
+		-o obj/libredwood26_fp.dylib src/nx789j/inject_fp26.c || exit 1
+	sign_adhoc obj/libredwood26_fp.dylib
+	$DYN -Isrc/nx789j -Os -Wall -Wextra \
+		-o obj/redwood_fpdec src/nx789j/redwood_fpdec.c || exit 1
+	sign_adhoc obj/redwood_fpdec
 fi
 
 if [ -d "$IOS/rootfs/usr/lib" ]; then
@@ -298,9 +368,15 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	for l in libannibale.dylib libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
 		libannibale-media.dylib libannibale-vt.dylib libannibale-store.dylib \
 		libannibale-fairplay.dylib libannibale-app.dylib libannibale-tweaks.dylib \
-		libannibalemetal.dylib libannibale-bb.dylib; do
+		libannibalemetal.dylib libannibale-bb.dylib \
+		libredwood26_store.dylib libredwood26_fp.dylib; do
 		[ -f obj/$l ] && cp obj/$l root/lib/
 	done
+	if [ "$APPLE_SERVICES" -ge 1 ]; then
+		[ -f obj/redwood_anisetted ] && cp obj/redwood_anisetted root/bin/
+		[ -f obj/redwood_fpdec ] && cp obj/redwood_fpdec root/bin/
+		cp com.redwood.anisetted.plist root/LaunchDaemons/
+	fi
 
 	air_lib=${AIR_DYLIB:-../out/ios26-resume/bbmetal-device/libannibaleair.dylib}
 	if [ -f "$air_lib" ]; then
@@ -357,12 +433,13 @@ PYINPUT
 	tmp=$(mktemp) && sed -e 's|^l\t/usr/share/zoneinfo\t/private/var/db/timezone/zoneinfo$|l\t/usr/share/zoneinfo.default\t/private/var/db/timezone/zoneinfo|' \
 		-e "s|^l\t/var/db/timezone/zoneinfo/[^\t]*\t/private/var/db/timezone/localtime\$|l\t/var/db/timezone/zoneinfo/$zone\t/private/var/db/timezone/localtime|" root/etc/var.skel >"$tmp" && cat "$tmp" >root/etc/var.skel && rm -f "$tmp"
 	cp -r var root/var
+	# var.skel.extra first: its directory lines must precede the file copies below.
+	cat var.skel.extra >> root/etc/var.skel
 	(cd var && find . -type f | sed 's|^\./||' | sort) | while read -r f; do
 		case $f in mobile/*) owner=501 ;; *) owner=0 ;; esac
 		printf 'f\t644\t%s\t%s\t/private/var/%s\t/var/%s\n' $owner $owner "$f" "$f"
 	done >> root/etc/var.skel
 	printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> root/etc/var.skel
-	cat var.skel.extra >> root/etc/var.skel
 	python3 mkbbfw.py --prefs root/etc   # the image file the var.skel.extra line copies to _wireless's ByHost preferences
 
 	python3 - "$IOS/rootfs/System/Library/CoreServices/SystemVersion.plist" <<'PY'
@@ -409,6 +486,26 @@ PY
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $IOS/rootfs.slt ] && VOLUME="--root-volume $IOS/rootfs.slt"
 	[ -n "$IOS_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $VOLUME $IOS/rootfs root/LaunchDaemons $IOS_JOBS
+	if [ "$APPLE_SERVICES" -ge 1 ]; then
+		python3 - "$APPLE_SERVICES" root/LaunchDaemons <<'PYJET'
+import plistlib, sys
+from pathlib import Path
+stage = int(sys.argv[1])
+dest = Path(sys.argv[2])
+names = ['com.apple.SecureBackupDaemon', 'com.apple.ckdiscretionaryd']
+if stage >= 3:
+    names.append('com.apple.apsd')
+for name in names:
+    path = dest / f'{name}.plist'
+    if not path.is_file():
+        continue
+    job = plistlib.loads(path.read_bytes())
+    jetsam = job.setdefault('JetsamProperties', {})
+    jetsam['ActiveSoftMemoryLimit'] = 48
+    jetsam['InactiveHardMemoryLimit'] = 32
+    path.write_bytes(plistlib.dumps(job, fmt=plistlib.FMT_BINARY))
+PYJET
+	fi
 fi
 
 # the GPU firmware Qualcomm redistributes is in the repository (firmware-gen8/README.md); ../fw-gpu holds

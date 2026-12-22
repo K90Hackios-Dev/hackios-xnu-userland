@@ -160,7 +160,7 @@ DENY = ('watchdog', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'softwareupdate',
         'obliterat', 'storage_mounter', 'com.apple.fud', 'sepd', 'seputil', 'ReportCrash',
         'lockdown', 'audio', 'jetsamproperties',
         'purplebuddy', 'restore', 'usb', 'dockaccessoryd',
-        'mobileassetd', 'bird',
+        'mobileassetd',
         # these start, crash and are asked for again, over and over. (aggregated, which was among them, is where
         # iOS 16 keeps its power log -- com.apple.powerlog.plxpclogger.xpc and the rest -- that Settings > Battery
         # waits for; it now runs through a session.)
